@@ -1,0 +1,25 @@
+APPLY HELPER - opens your queued job applications in a browser you can see, on your own PC.
+
+1. Install Python 3.11 or newer (python.org), ticking "Add python.exe to PATH".
+2. On the job finder site, Account page: fill in "Apply profile" and click "Make a helper key".
+3. Double-click start-helper.cmd. The first time it installs what it needs (a minute or two)
+   and asks for the helper key: paste it (right-click pastes) and press Enter. It keeps the key in
+   helper-key.txt; delete that file to change it. Leave the window open while you apply.
+4. On a job page, click "Apply with the helper". Within 15 seconds Edge opens the job, fills your
+   name, email and the like from your apply profile and attaches your CV. Then it asks the site for the
+   rest of the form: your saved answers first, then the site's AI, which answers from your CV and that
+   job. AI answers are outlined in orange: check them. Personal questions (salary, visa, notice period,
+   gender, consent boxes...) are left for you unless you saved your own answer on the Account page.
+   A blue bar at the top tells you what it did and what it left.
+5. YOU check everything, log in or solve a CAPTCHA if asked, and press the site's Submit button.
+   The helper never presses Submit. Then click "I applied" (or "Skip this job") on the blue bar.
+
+When you click "I applied", what you typed into questions the AI left (or changed from its answer) is
+saved on the site's Account page and used next time.
+
+UPDATES: before it starts and before each job, the helper checks the site for a newer version. If there is
+one, it downloads it, checks every file, keeps your helper key and browser profile, and starts again by
+itself. If the site can't be reached it carries on with the version it has.
+
+Your Applications page on the site shows every application and its status.
+Edge keeps a separate profile in the browser-profile folder, so sites you log in to stay logged in.

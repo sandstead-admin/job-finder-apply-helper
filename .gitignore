@@ -1,0 +1,6 @@
+helper-key.txt
+browser-profile/
+.venv/
+__pycache__/
+*.pyc
+.update-download/

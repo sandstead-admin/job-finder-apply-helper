@@ -1,0 +1,303 @@
+"""The apply helper: runs on YOUR PC and opens your queued applications in a real browser you can see.
+
+Before it starts and before each job it updates itself from the site if a newer version is there
+(updating.py). For each application you queued on the job finder site (job page → "Apply with the helper"):
+  1. it opens the job in Edge or Chrome, and follows an "Apply" link if the job page has one;
+  2. it fills in the empty fields it recognises from your apply profile and attaches the CV;
+  3. it STOPS. A bar at the top of the page says what it filled. You check everything, log in or
+     solve a CAPTCHA if the site asks, fix anything, and press the site's Submit button YOURSELF;
+  4. you click "I applied" or "Skip" on the bar, and it moves to the next one.
+It never presses Submit and never sends anything to the job site on its own.
+
+Start it with start-helper.ps1, or:  python apply_helper.py --server https://sandstead.tech:3001
+The first time it asks for your helper key (Account page → "Make a helper key") and keeps it in
+helper-key.txt next to this file. The browser keeps its own profile in browser-profile/, so sites you
+log in to stay logged in next time.
+"""
+import argparse
+import queue
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import requests
+from playwright.sync_api import sync_playwright
+
+import form_filling
+import updating
+
+HELPER_FOLDER = Path(__file__).resolve().parent
+HELPER_KEY_FILE = HELPER_FOLDER / "helper-key.txt"
+BROWSER_PROFILE_FOLDER = HELPER_FOLDER / "browser-profile"
+SECONDS_BETWEEN_QUEUE_CHECKS = 15
+
+# The bar shown at the top of every page of the application tab. Its buttons call back into this
+# program (job_finder_answer) through Playwright; a fresh page load puts the bar back.
+STATUS_BAR_SCRIPT = """
+(() => {
+  if (window.top !== window || document.getElementById("job-finder-bar")) return;
+  const showBar = () => {
+    if (!document.body || document.getElementById("job-finder-bar")) return;
+    const bar = document.createElement("div");
+    bar.id = "job-finder-bar";
+    bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1f44c4;color:#fff;" +
+      "font:14px Segoe UI,Arial,sans-serif;padding:8px 14px;display:flex;gap:10px;align-items:center;box-shadow:0 2px 8px #0004";
+    bar.innerHTML = `<span style="flex:1"><b>Job Finder:</b> <span id="job-finder-message">${window.jobFinderMessage || ""}</span></span>
+      <button id="job-finder-applied" style="background:#22a06b;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer">I applied</button>
+      <button id="job-finder-skip" style="background:#fff;color:#1f44c4;border:0;border-radius:6px;padding:6px 12px;cursor:pointer">Skip this job</button>
+      <button id="job-finder-hide" style="background:transparent;color:#fff;border:1px solid #fff8;border-radius:6px;padding:6px 8px;cursor:pointer" title="Hide this bar">▴</button>`;
+    document.body.appendChild(bar);
+    document.getElementById("job-finder-applied").onclick = () => window.job_finder_answer("applied");
+    document.getElementById("job-finder-skip").onclick = () => window.job_finder_answer("skipped");
+    document.getElementById("job-finder-hide").onclick = () => bar.remove();
+  };
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", showBar); else showBar();
+})();
+"""
+
+
+class JobFinderServer:
+    """The job finder site, called with the helper key."""
+
+    def __init__(self, server_address: str, helper_key: str):
+        self.server_address = server_address.rstrip("/")
+        self.session = requests.Session()
+        self.session.headers["X-Helper-Key"] = helper_key
+
+    def next_application(self) -> dict | None:
+        response = self.session.get(f"{self.server_address}/api/helper/next", timeout=30)
+        if response.status_code == 401:
+            HELPER_KEY_FILE.unlink(missing_ok=True)      # so the next start asks for the key again
+            sys.exit("The helper key is wrong or old. Make a new one on the Account page, start the helper again "
+                     "and paste the new key.")
+        response.raise_for_status()
+        return None if response.status_code == 204 else response.json()
+
+    def download_cv(self, application_id: int, into_folder: Path) -> Path:
+        response = self.session.get(f"{self.server_address}/api/helper/applications/{application_id}/cv", timeout=60)
+        response.raise_for_status()
+        disposition = response.headers.get("content-disposition", "")
+        file_name = disposition.split('filename="')[-1].rstrip('"') if 'filename="' in disposition else "CV.pdf"
+        cv_path = into_folder / Path(file_name).name
+        cv_path.write_bytes(response.content)
+        return cv_path
+
+    def form_answers(self, application_id: int, page_title: str, page_text: str, fields: list) -> dict:
+        """The site's answers for a form's fields: from the person's saved answers and the AI (can take a minute)."""
+        response = self.session.post(f"{self.server_address}/api/helper/applications/{application_id}/form-answers",
+                                     json={"page_title": page_title, "page_text": page_text, "fields": fields}, timeout=600)
+        if response.status_code in (429, 503):
+            raise RuntimeError(response.json().get("detail", "The AI couldn't answer."))
+        response.raise_for_status()
+        return response.json()
+
+    def save_answers(self, answers: list[dict]) -> None:
+        if answers:
+            self.session.post(f"{self.server_address}/api/helper/saved-answers", json={"answers": answers}, timeout=30)
+
+    def set_status(self, application_id: int, status: str, note: str = "") -> None:
+        self.session.put(f"{self.server_address}/api/helper/applications/{application_id}",
+                         json={"status": status, "note": note}, timeout=30)
+
+
+def read_helper_key() -> str:
+    if HELPER_KEY_FILE.exists():
+        return HELPER_KEY_FILE.read_text(encoding="utf-8-sig").strip()
+    helper_key = input("Paste your helper key (Account page → Make a helper key): ").strip()
+    HELPER_KEY_FILE.write_text(helper_key, encoding="utf-8")
+    return helper_key
+
+
+SECONDS_BETWEEN_PAGE_CHECKS = 1.5
+MAX_APPLY_CLICKS = 3             # "Apply" links followed by the helper for one job (stops loops)
+
+
+def open_and_fill(browser_context, application: dict, cv_path: Path, answers: queue.Queue, server=None):
+    """Open one application and stay with it until the person answers. Returns (status, note).
+
+    Every 1.5 seconds it looks at all of this application's tabs: a new tab (the site opened the form
+    there), a new address (sent on to the company's own site, or the next step of the form), or new
+    fields on the same page. Each time an application form appears, it fills its empty fields: first
+    from the apply profile, then the rest with the site's answers (the person's saved answers and the
+    AI), outlined in orange. On a page without a form it follows an "Apply" link (at most 3 times per
+    job). When the person clicks "I applied", what they typed into questions the AI left, or changed
+    from the AI's answer, is saved on the site for next time."""
+    title = f"{application['title']} at {application['company'] or 'the company'}"
+    first_tab = browser_context.pages[0]            # the blank tab that stays open between jobs
+    job_tab = browser_context.new_page()
+    try:
+        job_tab.goto(application["url"], wait_until="domcontentloaded", timeout=45000)
+    except Exception as error:
+        show_message(job_tab, f"{title}: couldn't open the job by myself ({type(error).__name__}). Open it by hand.")
+    checked_signatures = {}                          # tab -> the form signature it was last checked with
+    apply_clicks = 0
+    pages_already_clicked_on = set()                 # addresses where an "Apply" link was followed once already
+    everything_filled = []
+    asked_the_ai = {}                                # tab -> labels already sent to the site (not asked twice)
+    question_of_field = {}                           # field id -> its label, for the fields sent to the site
+    ai_value_of_field = {}                           # field id -> the answer the site gave ('' = none)
+    typed_value_of_field = {}                        # field id -> the last value seen in it
+    scan_number = 0
+    while answers.empty():
+        application_tabs = [tab for tab in browser_context.pages if tab is not first_tab and not tab.is_closed()]
+        if not application_tabs:
+            return "closed", "All the job's tabs were closed before an answer."
+        for tab in application_tabs:
+            try:
+                signature = form_filling.form_signature(tab)
+                if checked_signatures.get(tab) == signature:
+                    continue                          # nothing new on this tab
+                checked_signatures[tab] = signature
+                if form_filling.page_has_a_form(tab):
+                    filled = form_filling.fill_form(tab, application["profile"], str(cv_path))
+                    everything_filled += [item for item in filled if item not in everything_filled]
+                    tab.bring_to_front()
+                    message = f"{title}: done: {', '.join(filled) or 'nothing new'}."
+                    if server:
+                        scan_number += 1
+                        message += " " + fill_the_rest_with_ai(tab, server, application, scan_number, asked_the_ai,
+                                                               question_of_field, ai_value_of_field)
+                    message += (" Check everything, fill the rest and press the site's Submit button yourself, then "
+                                "click “I applied”. If there's a next step, I'll fill that too.")
+                    show_message(tab, message)
+                    print("  " + message)
+                    checked_signatures[tab] = form_filling.form_signature(tab)
+                    continue
+                may_click = apply_clicks < MAX_APPLY_CLICKS and tab.url not in pages_already_clicked_on
+                apply_link = form_filling.find_apply_link(tab) if may_click else None
+                if apply_link:
+                    apply_clicks += 1
+                    pages_already_clicked_on.add(tab.url)
+                    print(f"  Following “{apply_link.inner_text().strip()}” on {tab.url}")
+                    apply_link.click(timeout=5000)
+                    checked_signatures.pop(tab, None)  # look at this tab again once it has moved on
+                else:
+                    show_message(tab, f"{title}: no application form on this page yet. Go to the form (log in if "
+                                      "the site asks); I'll fill it as soon as it appears, also in a new tab.")
+            except Exception:
+                checked_signatures.pop(tab, None)      # the tab was busy loading: try again next round
+        for tab in application_tabs:                  # remember what is in the answered fields (the person's typing)
+            try:
+                typed_value_of_field.update({field_id: value for field_id, value in form_filling.current_values(tab).items()
+                                             if value and field_id in question_of_field})
+            except Exception:
+                pass
+        try:
+            # Waiting inside Playwright (not time.sleep) lets the bar's buttons reach this program.
+            first_tab.wait_for_timeout(SECONDS_BETWEEN_PAGE_CHECKS * 1000)
+        except Exception:
+            return "closed", "The browser was closed before an answer."
+    answer = answers.get()
+    if answer[0] == "applied" and server:
+        # The person's own answers: typed where the AI left a question empty, or changed from the AI's answer.
+        own_answers = [{"question": question_of_field[field_id], "answer": value}
+                       for field_id, value in typed_value_of_field.items()
+                       if value and value != ai_value_of_field.get(field_id, "") and question_of_field.get(field_id)]
+        try:
+            server.save_answers(own_answers)
+            if own_answers:
+                print(f"  Saved {len(own_answers)} of your answers on the site for next time (Account page).")
+        except Exception as error:
+            print(f"  Couldn't save your answers ({type(error).__name__}).")
+    for tab in browser_context.pages:                 # tidy up this job's tabs; the blank first tab stays
+        if tab is not first_tab:
+            try:
+                tab.close()
+            except Exception:
+                pass
+    return answer
+
+
+def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, asked_the_ai: dict,
+                          question_of_field: dict, ai_value_of_field: dict) -> str:
+    """Send the page's still-empty fields to the site and put its answers in. Returns a line for the bar."""
+    fields, page_text = form_filling.fields_for_ai(tab, scan_number)
+    already_asked = asked_the_ai.setdefault(tab, set())
+    fields = [field for field in fields if field["label"] and field["label"] not in already_asked]
+    if not fields:
+        return ""
+    show_message(tab, f"Filled what I knew; the AI is answering {len(fields)} more field(s) (up to a minute or two)… "
+                      "You can type meanwhile.")
+    try:
+        site_answer = server.form_answers(application["id"], tab.title(), page_text, fields)
+    except Exception as error:
+        return f"The AI couldn't answer this time ({error})."
+    already_asked.update(field["label"] for field in fields)
+    for field in fields:
+        question_of_field[field["id"]] = field["label"]
+        ai_value_of_field[field["id"]] = site_answer["answers"].get(field["id"], "")
+    filled_ids = form_filling.put_in_ai_answers(tab, site_answer["answers"])
+    line = f"The AI filled {len(filled_ids)} field(s), outlined in orange: check them."
+    if site_answer["from_saved"]:
+        line += f" {len(site_answer['from_saved'])} came from your saved answers."
+    left = [item["label"] for item in site_answer["left_for_you"]][:6]
+    if left:
+        line += " Left for you: " + "; ".join(label[:50] for label in left) + "."
+    return line
+
+
+def show_message(page, message: str) -> None:
+    try:
+        page.evaluate("""(message) => {
+            window.jobFinderMessage = message;
+            const span = document.getElementById("job-finder-message");
+            if (span) span.textContent = message;
+        }""", message)
+    except Exception:
+        pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Open your queued job applications in a browser you can see.")
+    parser.add_argument("--server", default="https://sandstead.tech:3001", help="the job finder site's address")
+    parser.add_argument("--browser", default="msedge", choices=["msedge", "chrome"], help="which installed browser to use")
+    arguments = parser.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")     # so “quotes” show right in PowerShell
+
+    server = JobFinderServer(arguments.server, read_helper_key())
+    server.next_application()          # checks the key before opening a browser (stops here if it's wrong)
+    if updating.update_if_needed(server.session, server.server_address):
+        sys.exit(updating.UPDATED_EXIT_CODE)       # start-helper.ps1 starts the new version
+    cv_folder = Path(tempfile.mkdtemp(prefix="job-finder-cvs-"))
+    answers: queue.Queue = queue.Queue()
+    print(f"Apply helper started. Checking {arguments.server} for queued applications every "
+          f"{SECONDS_BETWEEN_QUEUE_CHECKS} seconds. Press Ctrl+C to stop.")
+
+    with sync_playwright() as playwright:
+        browser_context = playwright.chromium.launch_persistent_context(
+            str(BROWSER_PROFILE_FOLDER), channel=arguments.browser, headless=False, no_viewport=True,
+            accept_downloads=False)
+        browser_context.expose_binding("job_finder_answer", lambda source, answer: answers.put((answer, "")))
+        browser_context.add_init_script(STATUS_BAR_SCRIPT)
+        try:
+            while True:
+                application = server.next_application()
+                if not application:
+                    time.sleep(SECONDS_BETWEEN_QUEUE_CHECKS)
+                    continue
+                # A newer helper first: the job stays queued and the new version takes it.
+                if updating.update_if_needed(server.session, server.server_address):
+                    browser_context.close()
+                    sys.exit(updating.UPDATED_EXIT_CODE)
+                if not browser_context.pages:
+                    browser_context.new_page()     # the blank tab that stays open between jobs
+                print(f"Opening: {application['title']} ({application['url']})")
+                server.set_status(application["id"], "opened")
+                while not answers.empty():
+                    answers.get()
+                try:
+                    cv_path = server.download_cv(application["id"], cv_folder)
+                    status, note = open_and_fill(browser_context, application, cv_path, answers, server)
+                except Exception as error:
+                    status, note = "failed", f"{type(error).__name__}: {error}"[:400]
+                server.set_status(application["id"], status, note)
+                print(f"  -> {status}")
+        except KeyboardInterrupt:
+            print("Stopped.")
+        finally:
+            browser_context.close()
+
+
+if __name__ == "__main__":
+    main()
