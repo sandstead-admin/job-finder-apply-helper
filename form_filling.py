@@ -209,6 +209,36 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
     return notAnApplication.test(around.filter(Boolean).join(" "));
   };
   const visible = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+  // The question a field belongs to, written above it in the page (e.g. Lever: "Are you authorized to
+  // work...?" above a select named "cards[...][field0]"): the first line of the nearest box around it.
+  const comparable = (text) => clean(text).toLowerCase().replace(/[^\\p{L}\\p{N}]+/gu, "");
+  const questionAround = (element, ownLabel) => {
+    let box = element.parentElement;
+    for (let level = 0; box && level < 6 && box.tagName !== "FORM" && box !== document.body; level += 1, box = box.parentElement) {
+      // Lines that are answers, not the question: the choices and labels of the fields in this box.
+      const answerLines = new Set([comparable(ownLabel)]);
+      box.querySelectorAll("input, select, textarea").forEach((field) => {
+        answerLines.add(comparable(labelOf(field)));
+        if (field.tagName === "SELECT") [...field.options].forEach((option) => answerLines.add(comparable(option.text)));
+      });
+      const legend = box.tagName === "FIELDSET" && box.querySelector("legend");
+      const lines = (legend ? legend.innerText : box.innerText || "").split("\\n").map(clean).filter(Boolean);
+      const question = lines.find((line) => {
+        const lineKey = comparable(line);
+        return lineKey && !answerLines.has(lineKey) && !comparable(ownLabel).includes(lineKey) && line.length <= 300;
+      });
+      if (question) return question;
+    }
+    return "";
+  };
+  const looksTechnical = (label, element) => !label || /[\\[\\]]/.test(label) || label === element.name || label === element.id ||
+    /^(type your (response|answer)|your answer|answer|response|select\\b.*|choose\\b.*|please select\\b.*)$/i.test(label);
+  const fullLabel = (element, ownLabel, isOption) => {
+    const question = questionAround(element, ownLabel);
+    if (looksTechnical(ownLabel, element)) return question || ownLabel;
+    if (isOption && question) return `${question}: ${ownLabel}`;
+    return ownLabel;
+  };
   const fields = [];
   const radioGroups = new Map();
   let number = 0;
@@ -222,8 +252,10 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
         const group = [...document.querySelectorAll(`input[type=radio][name="${CSS.escape(groupName)}"]`)];
         if (group.some((radio) => radio.checked)) { radioGroups.set(groupName, null); return; }
         const fieldset = element.closest("fieldset");
-        const question = clean(fieldset && fieldset.querySelector("legend") ? fieldset.querySelector("legend").innerText
+        const groupLabel = clean(fieldset && fieldset.querySelector("legend") ? fieldset.querySelector("legend").innerText
           : (element.closest("[role=radiogroup]") || {}).ariaLabel || groupName);
+        const question = looksTechnical(groupLabel, element)
+          ? (questionAround(group.length > 1 ? group[0].closest("label") || group[0] : element, labelOf(element)) || groupLabel) : groupLabel;
         const id = `${idPrefix}-${number++}`;
         group.forEach((radio) => radio.setAttribute("data-job-finder-ai", id));
         radioGroups.set(groupName, id);
@@ -235,7 +267,7 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
       if (element.checked) return;
       const id = `${idPrefix}-${number++}`;
       element.setAttribute("data-job-finder-ai", id);
-      fields.push({ id, label: labelOf(element), type: "checkbox", options: ["Yes", "No"], required: element.required });
+      fields.push({ id, label: fullLabel(element, labelOf(element), true), type: "checkbox", options: ["Yes", "No"], required: element.required });
       return;
     }
     if (element.tagName === "SELECT") {
@@ -243,13 +275,17 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
       const id = `${idPrefix}-${number++}`;
       element.setAttribute("data-job-finder-ai", id);
       const options = [...element.options].filter((option) => option.value && !option.disabled).map((option) => clean(option.text));
-      fields.push({ id, label: labelOf(element), type: "select", options, required: element.required });
+      // A label wrapping the drop-down also holds its options' text: take that out.
+      let ownLabel = labelOf(element);
+      [...element.options].forEach((option) => { if (clean(option.text)) ownLabel = ownLabel.replace(clean(option.text), " "); });
+      ownLabel = clean(ownLabel);
+      fields.push({ id, label: fullLabel(element, ownLabel, false), type: "select", options, required: element.required });
       return;
     }
     if (element.value) return;
     const id = `${idPrefix}-${number++}`;
     element.setAttribute("data-job-finder-ai", id);
-    fields.push({ id, label: labelOf(element), type: element.tagName === "TEXTAREA" ? "textarea" : type, options: [],
+    fields.push({ id, label: fullLabel(element, labelOf(element), false), type: element.tagName === "TEXTAREA" ? "textarea" : type, options: [],
                   required: element.required || element.getAttribute("aria-required") === "true" });
   });
   const firstField = document.querySelector("[data-job-finder-ai]");
@@ -284,6 +320,7 @@ APPLY_AI_ANSWER_SCRIPT = """
   const first = elements[0];
   const type = (first.getAttribute("type") || first.tagName).toLowerCase();
   if (type === "radio") {
+    if (elements.some((element) => element.checked)) return false;      // already answered
     const wanted = clean(value);
     const radio = elements.find((element) => labelOf(element).startsWith(wanted)) || elements.find((element) => labelOf(element).includes(wanted));
     if (!radio) return false;
@@ -295,10 +332,12 @@ APPLY_AI_ANSWER_SCRIPT = """
     mark(first.closest("label") || first); return true;
   }
   if (first.tagName === "SELECT") {
+    if (first.selectedIndex > 0 && first.value) return false;              // already chosen
     const option = [...first.options].find((choice) => clean(choice.text) === clean(value));
     if (!option) return false;
     first.value = option.value; tell(first); mark(first); return true;
   }
+  if (first.value) return false;                                           // the person typed something already
   const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(first), "value").set;
   setter.call(first, value);           // so sites built with React notice the new value too
   tell(first); mark(first); return true;

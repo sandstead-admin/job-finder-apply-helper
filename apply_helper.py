@@ -84,11 +84,18 @@ class JobFinderServer:
         return cv_path
 
     def form_answers(self, application_id: int, page_title: str, page_text: str, fields: list) -> dict:
-        """The site's answers for a form's fields: from the person's saved answers and the AI (can take a minute)."""
+        """Sends a form's fields. Answers at once from saved answers, the apply profile and the CV's contact
+        details; "ai_request_id" when the AI is answering the rest (ask with ai_answers_so_far)."""
         response = self.session.post(f"{self.server_address}/api/helper/applications/{application_id}/form-answers",
-                                     json={"page_title": page_title, "page_text": page_text, "fields": fields}, timeout=600)
-        if response.status_code in (429, 503):
-            raise RuntimeError(response.json().get("detail", "The AI couldn't answer."))
+                                     json={"page_title": page_title, "page_text": page_text, "fields": fields}, timeout=60)
+        if response.status_code == 429:
+            raise RuntimeError(response.json().get("detail", "The daily limit of AI answers is reached."))
+        response.raise_for_status()
+        return response.json()
+
+    def ai_answers_so_far(self, ai_request_id: int) -> dict:
+        """{"status": waiting / answering / done / failed, "answers", "left_for_you", "fields_done", "fields_total"}"""
+        response = self.session.get(f"{self.server_address}/api/helper/form-answers/{ai_request_id}", timeout=30)
         response.raise_for_status()
         return response.json()
 
@@ -138,6 +145,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     question_of_field = {}                           # field id -> its label, for the fields sent to the site
     ai_value_of_field = {}                           # field id -> the answer the site gave ('' = none)
     typed_value_of_field = {}                        # field id -> the last value seen in it
+    ai_still_answering = {}                          # tab -> the AI request whose answers are still coming
     scan_number = 0
     while answers.empty():
         application_tabs = [tab for tab in browser_context.pages if tab is not first_tab and not tab.is_closed()]
@@ -157,7 +165,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                     if server:
                         scan_number += 1
                         message += " " + fill_the_rest_with_ai(tab, server, application, scan_number, asked_the_ai,
-                                                               question_of_field, ai_value_of_field)
+                                                               question_of_field, ai_value_of_field, ai_still_answering)
                     message += (" Check everything, fill the rest and press the site's Submit button yourself, then "
                                 "click “I applied”. If there's a next step, I'll fill that too.")
                     show_message(tab, message)
@@ -177,6 +185,11 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                                       "the site asks); I'll fill it as soon as it appears, also in a new tab.")
             except Exception:
                 checked_signatures.pop(tab, None)      # the tab was busy loading: try again next round
+        for tab in list(ai_still_answering):           # the AI's answers that arrived since the last look
+            if tab.is_closed():
+                del ai_still_answering[tab]
+            elif time.monotonic() >= ai_still_answering[tab]["next_look"]:
+                put_in_new_ai_answers(tab, server, title, ai_still_answering, ai_value_of_field)
         for tab in application_tabs:                  # remember what is in the answered fields (the person's typing)
             try:
                 typed_value_of_field.update({field_id: value for field_id, value in form_filling.current_values(tab).items()
@@ -209,32 +222,69 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     return answer
 
 
+SECONDS_BETWEEN_AI_LOOKS = 5
+
+
 def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, asked_the_ai: dict,
-                          question_of_field: dict, ai_value_of_field: dict) -> str:
-    """Send the page's still-empty fields to the site and put its answers in. Returns a line for the bar."""
+                          question_of_field: dict, ai_value_of_field: dict, ai_still_answering: dict) -> str:
+    """Send the page's still-empty fields to the site; put in the answers it has at once. The AI's
+    answers come later (put_in_new_ai_answers). Returns a line for the bar."""
     fields, page_text = form_filling.fields_for_ai(tab, scan_number)
     already_asked = asked_the_ai.setdefault(tab, set())
     fields = [field for field in fields if field["label"] and field["label"] not in already_asked]
     if not fields:
         return ""
-    show_message(tab, f"Filled what I knew; the AI is answering {len(fields)} more field(s) (up to a minute or two)… "
-                      "You can type meanwhile.")
     try:
         site_answer = server.form_answers(application["id"], tab.title(), page_text, fields)
     except Exception as error:
-        return f"The AI couldn't answer this time ({error})."
+        return f"Couldn't ask the site for the other fields ({error})."
     already_asked.update(field["label"] for field in fields)
     for field in fields:
         question_of_field[field["id"]] = field["label"]
         ai_value_of_field[field["id"]] = site_answer["answers"].get(field["id"], "")
     filled_ids = form_filling.put_in_ai_answers(tab, site_answer["answers"])
-    line = f"The AI filled {len(filled_ids)} field(s), outlined in orange: check them."
-    if site_answer["from_saved"]:
-        line += f" {len(site_answer['from_saved'])} came from your saved answers."
+    line = f"Filled {len(filled_ids)} more from your profile, CV and saved answers (orange: check them)." if filled_ids else ""
     left = [item["label"] for item in site_answer["left_for_you"]][:6]
     if left:
         line += " Left for you: " + "; ".join(label[:50] for label in left) + "."
+    if site_answer.get("ai_request_id"):
+        ai_still_answering[tab] = {"request_id": site_answer["ai_request_id"], "put_in": set(filled_ids),
+                                   "next_look": time.monotonic() + SECONDS_BETWEEN_AI_LOOKS, "fields": site_answer["ai_fields"]}
+        line += (f" The AI is answering {site_answer['ai_fields']} more question(s) from your CV: they appear here as "
+                 "they're ready (a few minutes). You can type meanwhile; it never changes what you typed.")
     return line
+
+
+def put_in_new_ai_answers(tab, server, title: str, ai_still_answering: dict, ai_value_of_field: dict) -> None:
+    """Ask the site for the AI's answers so far and put in the new ones."""
+    waiting = ai_still_answering[tab]
+    waiting["next_look"] = time.monotonic() + SECONDS_BETWEEN_AI_LOOKS
+    try:
+        so_far = server.ai_answers_so_far(waiting["request_id"])
+    except Exception as error:
+        del ai_still_answering[tab]
+        show_message(tab, f"{title}: the AI's answers didn't arrive ({type(error).__name__}). Fill the rest yourself.")
+        return
+    new_answers = {field_id: value for field_id, value in so_far["answers"].items() if field_id not in waiting["put_in"]}
+    if new_answers:
+        ai_value_of_field.update(new_answers)
+        waiting["put_in"].update(new_answers)
+        form_filling.put_in_ai_answers(tab, new_answers)
+    if so_far["status"] == "failed":
+        del ai_still_answering[tab]
+        show_message(tab, f"{title}: the AI couldn't answer ({so_far['error'][:120]}). Fill the rest yourself, then "
+                          "press the site's Submit button and click “I applied”.")
+    elif so_far["status"] == "done":
+        del ai_still_answering[tab]
+        left = [item["label"][:50] for item in so_far["left_for_you"]][:6]
+        message = (f"{title}: the AI answered {len(so_far['answers'])} of {so_far['fields_total']} question(s), outlined in "
+                   "orange: check them." + (f" Left for you: {'; '.join(left)}." if left else "") +
+                   " Then press the site's Submit button yourself and click “I applied”.")
+        show_message(tab, message)
+        print("  " + message)
+    elif new_answers or so_far["status"] == "answering":
+        show_message(tab, f"{title}: the AI is answering… {so_far['fields_done']} of {so_far['fields_total']} question(s) "
+                          f"done{', filled the new ones (orange)' if new_answers else ''}. You can type meanwhile.")
 
 
 def show_message(page, message: str) -> None:
