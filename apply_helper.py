@@ -25,6 +25,7 @@ import requests
 from playwright.sync_api import sync_playwright
 
 import form_filling
+import answers_file
 import updating
 
 HELPER_FOLDER = Path(__file__).resolve().parent
@@ -250,8 +251,9 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
     if site_answer.get("ai_request_id"):
         ai_still_answering[tab] = {"request_id": site_answer["ai_request_id"], "put_in": set(filled_ids),
                                    "next_look": time.monotonic() + SECONDS_BETWEEN_AI_LOOKS, "fields": site_answer["ai_fields"]}
-        line += (f" The AI is answering {site_answer['ai_fields']} more question(s) from your CV: they appear here as "
-                 "they're ready (a few minutes). You can type meanwhile; it never changes what you typed.")
+        line += (f" The AI is answering the other {site_answer['ai_fields']} question(s) (guessing where your CV doesn't "
+                 "tell): they appear here as they're ready (a few minutes). You can type meanwhile; it never changes "
+                 "what you typed.")
     return line
 
 
@@ -309,6 +311,8 @@ def main():
     server.next_application()          # checks the key before opening a browser (stops here if it's wrong)
     if updating.update_if_needed(server.session, server.server_address):
         sys.exit(updating.UPDATED_EXIT_CODE)       # start-helper.ps1 starts the new version
+    answers_file.sync_answers_file(server.session, server.server_address)
+    print(f"Your answers for forms: “{answers_file.answers_file_path()}” (change it any time).")
     cv_folder = Path(tempfile.mkdtemp(prefix="job-finder-cvs-"))
     answers: queue.Queue = queue.Queue()
     print(f"Apply helper started. Checking {arguments.server} for queued applications every "
@@ -330,6 +334,7 @@ def main():
                 if updating.update_if_needed(server.session, server.server_address):
                     browser_context.close()
                     sys.exit(updating.UPDATED_EXIT_CODE)
+                answers_file.sync_answers_file(server.session, server.server_address)   # your edits, the AI's new answers
                 if not browser_context.pages:
                     browser_context.new_page()     # the blank tab that stays open between jobs
                 print(f"Opening: {application['title']} ({application['url']})")

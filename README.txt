@@ -14,8 +14,10 @@ APPLY HELPER - opens your queued job applications in a browser you can see, on y
 5. YOU check everything, log in or solve a CAPTCHA if asked, and press the site's Submit button.
    The helper never presses Submit. Then click "I applied" (or "Skip this job") on the blue bar.
 
-When you click "I applied", what you typed into questions the AI left (or changed from its answer) is
-saved on the site's Account page and used next time.
+YOUR ANSWERS FILE: "Job Finder answers.txt" on your Desktop holds your answers for form questions, one per
+line:  keywords = answer   (e.g.  notice period = 1 month). A question containing all the keywords is filled
+at once, without the AI. The AI's answers and what you type into forms are added to it by themselves. Change
+any line and save: the helper sends it to the site before its next job (it's also on the Account page).
 
 UPDATES: before it starts and before each job, the helper checks the site for a newer version. If there is
 one, it downloads it, checks every file, keeps your helper key and browser profile, and starts again by
