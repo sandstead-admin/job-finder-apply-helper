@@ -15,6 +15,7 @@ helper-key.txt next to this file. The browser keeps its own profile in browser-p
 log in to stay logged in next time.
 """
 import argparse
+from urllib.parse import urlsplit
 import queue
 import sys
 import tempfile
@@ -104,6 +105,13 @@ class JobFinderServer:
         if answers:
             self.session.post(f"{self.server_address}/api/helper/saved-answers", json={"answers": answers}, timeout=30)
 
+    def captcha_found(self, address: str, captcha_kind: str) -> dict:
+        """Marks the site as asking for a CAPTCHA; the site skips the person's other queued jobs there."""
+        response = self.session.post(f"{self.server_address}/api/helper/captcha-found",
+                                     json={"url": address, "captcha_kind": captcha_kind}, timeout=30)
+        response.raise_for_status()
+        return response.json()
+
     def set_status(self, application_id: int, status: str, note: str = "") -> None:
         self.session.put(f"{self.server_address}/api/helper/applications/{application_id}",
                          json={"status": status, "note": note}, timeout=30)
@@ -148,10 +156,22 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     typed_value_of_field = {}                        # field id -> the last value seen in it
     ai_still_answering = {}                          # tab -> the AI request whose answers are still coming
     scan_number = 0
+    human_check_seen_at = {}                         # tab -> when a "checking your browser" page was first seen
     while answers.empty():
         application_tabs = [tab for tab in browser_context.pages if tab is not first_tab and not tab.is_closed()]
         if not application_tabs:
             return "closed", "All the job's tabs were closed before an answer."
+        if application.get("skip_captcha_sites") and server:
+            captcha = captcha_to_skip(application_tabs, application, human_check_seen_at)
+            if captcha:
+                address, captcha_kind = captcha
+                try:
+                    domain = server.captcha_found(address, captcha_kind)["domain"]
+                except Exception:
+                    domain = address
+                close_job_tabs(browser_context, first_tab)
+                print(f"  {captcha_kind} on {domain}: skipped, with every queued job going there (Settings).")
+                return "skipped", f"Skipped: {domain} asks for a CAPTCHA ({captcha_kind})."
         for tab in application_tabs:
             try:
                 signature = form_filling.form_signature(tab)
@@ -214,13 +234,41 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 print(f"  Saved {len(own_answers)} of your answers on the site for next time (Account page).")
         except Exception as error:
             print(f"  Couldn't save your answers ({type(error).__name__}).")
-    for tab in browser_context.pages:                 # tidy up this job's tabs; the blank first tab stays
+    close_job_tabs(browser_context, first_tab)
+    return answer
+
+
+SECONDS_A_HUMAN_CHECK_MAY_TAKE = 12      # "Checking your browser..." pages often let you through by themselves
+
+
+def captcha_to_skip(application_tabs: list, application: dict, human_check_seen_at: dict) -> tuple[str, str] | None:
+    """(the tab's address, what kind of CAPTCHA) when a tab is on a site known to ask for one, or shows one now."""
+    for tab in application_tabs:
+        address = tab.url or ""
+        host = urlsplit(address).hostname or ""
+        host = host[4:] if host.startswith("www.") else host
+        if any(host == domain or host.endswith("." + domain) for domain in application.get("captcha_domains", [])):
+            return address, "known CAPTCHA site"
+        captcha_kind = form_filling.captcha_on_page(tab)
+        if captcha_kind == "human check page":
+            first_seen = human_check_seen_at.setdefault(tab, time.monotonic())
+            if time.monotonic() - first_seen < SECONDS_A_HUMAN_CHECK_MAY_TAKE:
+                continue
+        elif not captcha_kind:
+            human_check_seen_at.pop(tab, None)
+        if captcha_kind:
+            return address, captcha_kind
+    return None
+
+
+def close_job_tabs(browser_context, first_tab) -> None:
+    """Tidy up this job's tabs; the blank first tab stays."""
+    for tab in browser_context.pages:
         if tab is not first_tab:
             try:
                 tab.close()
             except Exception:
                 pass
-    return answer
 
 
 SECONDS_BETWEEN_AI_LOOKS = 5

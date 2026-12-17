@@ -25,3 +25,7 @@ itself. If the site can't be reached it carries on with the version it has.
 
 Your Applications page on the site shows every application and its status.
 Edge keeps a separate profile in the browser-profile folder, so sites you log in to stay logged in.
+
+CAPTCHAS: with "Skip sites with a CAPTCHA" on (the site's Settings page), the helper skips a job as soon as a
+CAPTCHA shows ("I'm not a robot", a picture puzzle, "verify you are human"), marks that site's domain, and every
+queued job going to that domain is skipped too. Off: it stays on the page for you to solve the CAPTCHA.

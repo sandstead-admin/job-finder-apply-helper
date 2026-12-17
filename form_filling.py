@@ -405,3 +405,48 @@ def current_values(page) -> dict:
         except Exception:
             continue
     return values
+
+
+# ---------------------------------------------------------------- CAPTCHAs
+# What kind of CAPTCHA the page shows the person, or "" for none. Only VISIBLE ones count: many forms carry
+# an invisible reCAPTCHA / hCaptcha that never asks anything, and those sites work fine.
+CAPTCHA_ON_PAGE_SCRIPT = """
+() => {
+  const shown = (element) => {
+    const box = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    return box.width > 30 && box.height > 30 && style.visibility !== "hidden" && style.display !== "none"
+           && Number(style.opacity || 1) > 0.1;
+  };
+  const captchaFrames = [
+    [/google\\.com\\/recaptcha\\/.*(anchor|bframe)/, /size=invisible/, "reCAPTCHA"],
+    [/recaptcha\\.net\\/recaptcha\\/.*(anchor|bframe)/, /size=invisible/, "reCAPTCHA"],
+    [/hcaptcha\\.com\\/captcha/, /frame=checkbox-invisible/, "hCaptcha"],
+    [/challenges\\.cloudflare\\.com/, null, "Cloudflare Turnstile"],
+    [/arkoselabs\\.com|funcaptcha\\.com/, null, "Arkose (FunCaptcha)"],
+    [/geetest\\.com/, null, "GeeTest"],
+    [/captcha-delivery\\.com/, null, "DataDome"],
+  ];
+  for (const frame of document.querySelectorAll("iframe")) {
+    const address = frame.src || "";
+    for (const [pattern, invisiblePattern, kind] of captchaFrames) {
+      if (pattern.test(address) && !(invisiblePattern && invisiblePattern.test(address)) && shown(frame)) return kind;
+    }
+  }
+  for (const element of document.querySelectorAll("#px-captcha, .px-captcha, [id^='captcha-container'], img[src*='captcha' i]")) {
+    if (shown(element)) return "picture CAPTCHA";
+  }
+  const pageWords = (document.title + " " + (document.body ? document.body.innerText.slice(0, 600) : "")).toLowerCase();
+  if (/just a moment|attention required|verify you are human|checking your browser|press & hold|are you a robot/.test(pageWords)) {
+    return "human check page";
+  }
+  return "";
+}
+"""
+
+
+def captcha_on_page(page) -> str:
+    try:
+        return page.evaluate(CAPTCHA_ON_PAGE_SCRIPT) or ""
+    except Exception:
+        return ""
