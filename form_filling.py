@@ -73,8 +73,20 @@ DESCRIBE_FIELDS_SCRIPT = """
     const describedWords = [labelTexts.join(" "), element.name, element.id, element.placeholder,
       element.getAttribute("autocomplete"), element.getAttribute("aria-label")].filter(Boolean).join(" | ");
     element.setAttribute("data-job-finder-field", String(index));
-    fields.push({ number: String(index), type, words: describedWords.toLowerCase(), is_empty: !element.value,
-                  tag: element.tagName.toLowerCase(), outside_the_application: isOutsideTheApplication(element) });
+    // An upload box's question is often written around it ("Additional documents *"), not in a label.
+    let aroundText = "";
+    if (type === "file") {
+      // The biggest box around it that holds no other field: its heading and drop-zone text.
+      let box = element.parentElement;
+      for (let level = 0; box && level < 5 && box.tagName !== "FORM"; level += 1, box = box.parentElement) {
+        if (box.querySelectorAll("input:not([type=hidden]), textarea, select").length > 1) break;
+        aroundText = (box.innerText || "").slice(0, 200);
+      }
+    }
+    const required = element.required || element.getAttribute("aria-required") === "true" ||
+      (type === "file" && /\\*|required|mandatory|pflicht|erforderlich|obligatoire|مطلوب/i.test(labelTexts.join(" ") + " " + aroundText));
+    fields.push({ number: String(index), type, words: (describedWords + " | " + aroundText).toLowerCase(), is_empty: !element.value,
+                  required, tag: element.tagName.toLowerCase(), outside_the_application: isOutsideTheApplication(element) });
   });
   return fields;
 }
@@ -115,6 +127,11 @@ def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
                     if cv_file_path and (looks_like_cv or only_file_field) and "CV attached" not in filled:
                         element.set_input_files(cv_file_path)
                         filled.append("CV attached")
+                    elif cv_file_path and field["required"] and field["is_empty"]:
+                        # A required upload for something else (cover letter, certificates, other documents):
+                        # the CV goes there too for now, so the form can be sent.
+                        element.set_input_files(cv_file_path)
+                        filled.append("CV attached to a required upload")
                     continue
                 if not field["is_empty"] or field["tag"] == "select":
                     continue
