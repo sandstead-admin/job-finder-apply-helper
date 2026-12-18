@@ -169,6 +169,9 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     tabs_with_a_form = set()
     send_clicks = {}                                 # page address -> times its Send/Next button was clicked
     settings_read_at = time.monotonic()
+    problems_shown = set()
+    look_again_at = {}                               # tab without a form -> when to look at it again
+    cookie_banner_answered = set()
     while answers.empty():
         if server and time.monotonic() - settings_read_at > SECONDS_BETWEEN_SETTINGS_LOOKS:
             # The person may turn "Send applications by itself" on (or off) while this job is open.
@@ -198,10 +201,17 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
         for tab in application_tabs:
             try:
                 signature = form_filling.form_signature(tab)
-                if checked_signatures.get(tab) == signature:
+                if checked_signatures.get(tab) == signature and time.monotonic() < look_again_at.get(tab, float("inf")):
                     continue                          # nothing new on this tab
+                look_again_at.pop(tab, None)
                 checked_signatures[tab] = signature
                 last_change_at[tab] = time.monotonic()
+                if tab not in cookie_banner_answered:
+                    cookie_choice = form_filling.answer_cookie_banner(tab)
+                    if cookie_choice:
+                        cookie_banner_answered.add(tab)
+                        print(f"  Cookie banner: “{cookie_choice}”.")
+                        tab.wait_for_timeout(500)
                 # The form, or a later step of it (no name or email there, only more questions)
                 if form_filling.page_has_a_form(tab) or (tab in tabs_with_a_form and form_filling.has_questions(tab)):
                     tabs_with_a_form.add(tab)
@@ -227,14 +237,21 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 if apply_link:
                     apply_clicks += 1
                     pages_already_clicked_on.add(tab.url)
-                    print(f"  Following “{apply_link.inner_text().strip()}” on {tab.url}")
+                    print(f"  Following “{(apply_link.inner_text(timeout=2000) or '').strip()}” on {tab.url}")
                     apply_link.click(timeout=5000)
                     checked_signatures.pop(tab, None)  # look at this tab again once it has moved on
                 else:
                     show_message(tab, f"{title}: no application form on this page yet. Go to the form (log in if "
                                       "the site asks); I'll fill it as soon as it appears, also in a new tab.")
-            except Exception:
+                    # Pages drawn by JavaScript show their Apply button (or form) a little later, without a
+                    # new address: look again in a few seconds instead of waiting for a change.
+                    look_again_at[tab] = time.monotonic() + SECONDS_BEFORE_LOOKING_AGAIN
+            except Exception as error:
                 checked_signatures.pop(tab, None)      # the tab was busy loading: try again next round
+                problem = f"{type(error).__name__}: {str(error).splitlines()[0][:160] if str(error) else ''}"
+                if problem not in problems_shown:        # each problem once, so it can be found
+                    problems_shown.add(problem)
+                    print(f"  (on {tab.url[:80]}: {problem})")
         for tab in list(ai_still_answering):           # the AI's answers that arrived since the last look
             if tab.is_closed():
                 del ai_still_answering[tab]
@@ -253,6 +270,11 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                    for tab in application_tabs if not tab.is_closed()):
                 answers.put(("applied", "The site confirmed the application" + (" (sent by the helper)." if send_clicks else ".")))
                 continue
+        if not tabs_with_a_form and (time.monotonic() - started_at) / 60 > MINUTES_TO_FIND_A_FORM_WITH_YOU and not by_itself:
+            # Never waiting forever: nothing to fill showed up (a sign-in wall, or a site the helper can't use).
+            answers.put(("skipped", f"No application form showed within {MINUTES_TO_FIND_A_FORM_WITH_YOU} minutes; "
+                                    "apply by hand (the site may need you to sign in)."))
+            continue
         if by_itself:
             outcome = send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_change_at,
                                      send_clicks, checked_signatures, started_at, title)
@@ -282,7 +304,9 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
 
 SECONDS_BETWEEN_SETTINGS_LOOKS = 30
 MOST_MINUTES_PER_JOB_BY_ITSELF = 15
+SECONDS_BEFORE_LOOKING_AGAIN = 5         # a page without a form: its Apply button may still be drawing
 MINUTES_TO_FIND_A_FORM_BY_ITSELF = 3
+MINUTES_TO_FIND_A_FORM_WITH_YOU = 10     # "Send by itself" off: time for you to sign in or open the form
 SECONDS_QUIET_BEFORE_SENDING = 4         # the form hasn't changed for this long (answers in, next step loaded)
 MOST_SEND_CLICKS_PER_PAGE = 3
 
@@ -349,7 +373,7 @@ def close_job_tabs(browser_context, first_tab) -> None:
                 pass
 
 
-SECONDS_BETWEEN_AI_LOOKS = 5
+SECONDS_BETWEEN_AI_LOOKS = 3            # the site has each answer as soon as the AI writes its line
 
 
 def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, asked_the_ai: dict,

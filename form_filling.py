@@ -64,7 +64,17 @@ DESCRIBE_FIELDS_SCRIPT = """
     // A framework drop-down's search box: typing alone doesn't choose anything; the AI step opens and picks.
     if (element.getAttribute("role") === "combobox" || /^(list|both)$/.test(element.getAttribute("aria-autocomplete") || "")) return;
     const box = element.getBoundingClientRect();
-    const visible = type === "file" || (box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== "hidden");
+    // An upload box is often a hidden input inside a visible drop zone: it counts when the box around it
+    // is shown. One inside a hidden tab or a closed panel ("Apply" tab not opened yet) doesn't count.
+    const shownAround = (start) => {
+      for (let box = start, level = 0; box && level < 4; box = box.parentElement, level += 1) {
+        const area = box.getBoundingClientRect();
+        if (area.width > 0 && area.height > 0 && getComputedStyle(box).visibility !== "hidden") return true;
+      }
+      return false;
+    };
+    const visible = type === "file" ? shownAround(element)
+      : (box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== "hidden");
     if (!visible) return;
     const labelTexts = [];
     if (element.id) document.querySelectorAll(`label[for="${CSS.escape(element.id)}"]`).forEach((label) => labelTexts.push(label.innerText));
@@ -185,19 +195,59 @@ def form_signature(page) -> str:
     return f"{page.url}#{field_count}"
 
 
+FIND_APPLY_LINK_SCRIPT = """
+(applyWords) => {
+  document.querySelectorAll("[data-job-finder-apply]").forEach((element) => element.removeAttribute("data-job-finder-apply"));
+  const candidates = document.querySelectorAll("a, button, [role=button], [role=tab], input[type=button]");
+  for (const element of candidates) {
+    if (element.closest("form") && element.closest("form").querySelector("input:not([type=hidden]), textarea")) continue;
+    const text = (element.innerText || element.value || element.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim().toLowerCase();
+    if (!text || text.length >= 40 || !applyWords.some((word) => text === word || text.startsWith(word))) continue;
+    const box = element.getBoundingClientRect();
+    if (!box.width || !box.height || getComputedStyle(element).visibility === "hidden") continue;
+    element.setAttribute("data-job-finder-apply", "1");
+    return text;
+  }
+  return "";
+}
+"""
+
+
 def find_apply_link(page):
-    """A link or button that leads to the application form. Only used on a page WITHOUT an application
-    form, and never a button inside a form, so it can't send anything."""
-    candidates = page.locator("a, button:not(form button), [role=button]:not(form [role=button])")
-    for candidate in candidates.all()[:400]:
+    """A link, button or tab that leads to the application form, in the page or a frame inside it. Only
+    used on a page WITHOUT an application form, and never a button inside a form, so it sends nothing."""
+    for frame in page.frames:
         try:
-            text = (candidate.inner_text(timeout=500) or "").strip().lower()
+            if frame.evaluate(FIND_APPLY_LINK_SCRIPT, APPLY_LINK_WORDS):
+                return frame.locator("[data-job-finder-apply]").first
         except Exception:
             continue
-        if text and len(text) < 40 and any(text == word or text.startswith(word) for word in APPLY_LINK_WORDS):
-            if candidate.is_visible():
-                return candidate
     return None
+
+
+# Cookie banners cover the page and catch clicks: the most private choice is clicked ("necessary only").
+COOKIE_CHOICE_SCRIPT = """
+() => {
+  const choices = /^(reject all|decline all|decline|deny|only necessary|necessary only|agree to necessary|accept necessary|use necessary|essential only|only essential|alle ablehnen|ablehnen|nur notwendige|nur erforderliche|tout refuser|refuser|weigeren|alleen noodzakelijk)/i;
+  for (const button of document.querySelectorAll("button, [role=button], a")) {
+    const text = (button.innerText || "").replace(/\\s+/g, " ").trim();
+    const box = button.getBoundingClientRect();
+    if (text && text.length < 40 && choices.test(text) && box.width && box.height) { button.click(); return text; }
+  }
+  return "";
+}
+"""
+
+
+def answer_cookie_banner(page) -> str:
+    for frame in page.frames:
+        try:
+            choice = frame.evaluate(COOKIE_CHOICE_SCRIPT)
+            if choice:
+                return choice
+        except Exception:
+            continue
+    return ""
 
 
 # ---------------------------------------------------------------- AI answers for the rest of the form (phase 10)
