@@ -27,6 +27,8 @@ from playwright.sync_api import sync_playwright
 
 import form_filling
 import answers_file
+import local_answers
+from local_answers import answers_map
 import updating
 
 HELPER_FOLDER = Path(__file__).resolve().parent
@@ -292,6 +294,9 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
         own_answers = [{"question": question_of_field[field_id], "answer": value}
                        for field_id, value in typed_value_of_field.items()
                        if value and value != ai_value_of_field.get(field_id, "") and question_of_field.get(field_id)]
+        for item in own_answers:
+            answers_map.learn(item["question"], item["answer"], "you", save=False)
+        answers_map.save()
         try:
             server.save_answers(own_answers)
             if own_answers:
@@ -376,64 +381,133 @@ def close_job_tabs(browser_context, first_tab) -> None:
 SECONDS_BETWEEN_AI_LOOKS = 3            # the site has each answer as soon as the AI writes its line
 
 
+def describe_field(field: dict) -> str:
+    """'[radio] Do you need visa sponsorship?  (Yes / No)' for the terminal."""
+    choices = f"  ({' / '.join(field['options'][:8])}{' …' if len(field['options']) > 8 else ''})" \
+        if field.get("options") and field["type"] != "checkbox" else ""
+    required = " *" if field.get("required") else ""
+    return f"[{field['type']}] {field['label'][:90]}{required}{choices}"
+
+
+def seconds_since(moment: float) -> str:
+    return f"+{time.monotonic() - moment:.1f} s"
+
+
 def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, asked_the_ai: dict,
                           question_of_field: dict, ai_value_of_field: dict, ai_still_answering: dict) -> str:
-    """Send the page's still-empty fields to the site; put in the answers it has at once. The AI's
-    answers come later (put_in_new_ai_answers). Returns a line for the bar."""
+    """The page's still-empty questions: first from the answers map on this PC (no network, no AI), then the
+    rest go to the site, which answers what it can at once; its AI's answers come later
+    (put_in_new_ai_answers). Everything is printed in the terminal. Returns a line for the bar."""
     fields, page_text = form_filling.fields_for_ai(tab, scan_number)
     already_asked = asked_the_ai.setdefault(tab, set())
     fields = [field for field in fields if field["label"] and field["label"] not in already_asked]
     if not fields:
         return ""
+    print(f"  Questions still empty on {tab.url[:90]} ({len(fields)}):")
+    for field in fields:
+        print(f"     {describe_field(field)}")
+
+    # 1. The answers map on this PC
+    from_this_pc = {}
+    for field in fields:
+        found = answers_map.best_answer(field)
+        if found:
+            from_this_pc[field["id"]] = found
+    if from_this_pc:
+        print(f"  From the answers map on this PC ({len(from_this_pc)}):")
+        for field in fields:
+            if field["id"] in from_this_pc:
+                value, how = from_this_pc[field["id"]]
+                print(f"     {field['label'][:70]}  ->  {value[:80]}   ({how})")
+        filled_here = form_filling.put_in_ai_answers(tab, {field_id: value for field_id, (value, _) in from_this_pc.items()})
+        for field in fields:
+            if field["id"] in filled_here:
+                question_of_field[field["id"]] = field["label"]
+                ai_value_of_field[field["id"]] = from_this_pc[field["id"]][0]
+                already_asked.add(field["label"])
+        fields = [field for field in fields if field["id"] not in filled_here]
+    if not fields:
+        return f"Filled {len(from_this_pc)} from the answers map on this PC (orange: check them)."
+
+    # 2. The rest go to the site (its answers map, profile, CV, then its AI)
+    print(f"  Sending {len(fields)} to the site at {time.strftime('%H:%M:%S')}:")
+    for field in fields:
+        print(f"     {field['label'][:90]}")
+    sent_at = time.monotonic()
     try:
         site_answer = server.form_answers(application["id"], tab.title(), page_text, fields)
     except Exception as error:
+        print(f"  The site didn't answer ({type(error).__name__}: {error}).")
         return f"Couldn't ask the site for the other fields ({error})."
     already_asked.update(field["label"] for field in fields)
+    label_of = {field["id"]: field["label"] for field in fields}
     for field in fields:
         question_of_field[field["id"]] = field["label"]
         ai_value_of_field[field["id"]] = site_answer["answers"].get(field["id"], "")
+    if site_answer["answers"]:
+        print(f"  {seconds_since(sent_at)}  the site answered {len(site_answer['answers'])} at once:")
+        for field_id, value in site_answer["answers"].items():
+            print(f"     {label_of.get(field_id, field_id)[:70]}  ->  {value[:80]}")
+            answers_map.learn(label_of.get(field_id, ""), value, "site", save=False)
+        answers_map.save()
     filled_ids = form_filling.put_in_ai_answers(tab, site_answer["answers"])
-    line = f"Filled {len(filled_ids)} more from your profile, CV and saved answers (orange: check them)." if filled_ids else ""
+    line = f"Filled {len(filled_ids) + len(from_this_pc)} from your answers, profile and CV (orange: check them)." \
+        if filled_ids or from_this_pc else ""
     left = [item["label"] for item in site_answer["left_for_you"]][:6]
     if left:
         line += " Left for you: " + "; ".join(label[:50] for label in left) + "."
     if site_answer.get("ai_request_id"):
+        print(f"  {seconds_since(sent_at)}  the AI is answering {site_answer['ai_fields']}:")
+        for field in fields:
+            if field["id"] not in site_answer["answers"] and field["id"] not in [item["id"] for item in site_answer["left_for_you"]]:
+                print(f"     {field['label'][:90]}")
         ai_still_answering[tab] = {"request_id": site_answer["ai_request_id"], "put_in": set(filled_ids),
-                                   "next_look": time.monotonic() + SECONDS_BETWEEN_AI_LOOKS, "fields": site_answer["ai_fields"]}
+                                   "next_look": time.monotonic() + SECONDS_BETWEEN_AI_LOOKS, "fields": site_answer["ai_fields"],
+                                   "sent_at": sent_at, "label_of": label_of, "last_said": 0}
         line += (f" The AI is answering the other {site_answer['ai_fields']} question(s) (guessing where your CV doesn't "
-                 "tell): they appear here as they're ready (a few minutes). You can type meanwhile; it never changes "
-                 "what you typed.")
+                 "tell): they appear here as they're ready. You can type meanwhile; it never changes what you typed.")
     return line
 
 
 def put_in_new_ai_answers(tab, server, title: str, ai_still_answering: dict, ai_value_of_field: dict) -> None:
-    """Ask the site for the AI's answers so far and put in the new ones."""
+    """Ask the site for the AI's answers so far, put in the new ones and print them with the time."""
     waiting = ai_still_answering[tab]
     waiting["next_look"] = time.monotonic() + SECONDS_BETWEEN_AI_LOOKS
     try:
         so_far = server.ai_answers_so_far(waiting["request_id"])
     except Exception as error:
         del ai_still_answering[tab]
+        print(f"  The AI's answers didn't arrive ({type(error).__name__}).")
         show_message(tab, f"{title}: the AI's answers didn't arrive ({type(error).__name__}). Fill the rest yourself.")
         return
+    label_of = waiting.get("label_of", {})
     new_answers = {field_id: value for field_id, value in so_far["answers"].items() if field_id not in waiting["put_in"]}
     if new_answers:
         ai_value_of_field.update(new_answers)
         waiting["put_in"].update(new_answers)
         form_filling.put_in_ai_answers(tab, new_answers)
+        for field_id, value in new_answers.items():
+            print(f"  {seconds_since(waiting['sent_at'])}  AI: {label_of.get(field_id, field_id)[:70]}  ->  {value[:80]}")
+            answers_map.learn(label_of.get(field_id, ""), value, "ai", save=False)
+        answers_map.save()
+    elif so_far["status"] in ("waiting", "answering") and time.monotonic() - waiting["last_said"] > 30:
+        waiting["last_said"] = time.monotonic()
+        print(f"  {seconds_since(waiting['sent_at'])}  the AI is {'reading the CV and the job' if not so_far['fields_done'] else 'answering'}"
+              f"… {so_far['fields_done']} of {so_far['fields_total']} done")
     if so_far["status"] == "failed":
         del ai_still_answering[tab]
+        print(f"  {seconds_since(waiting['sent_at'])}  the AI couldn't answer: {so_far.get('error', '')[:120]}")
         show_message(tab, f"{title}: the AI couldn't answer ({so_far['error'][:120]}). Fill the rest yourself, then "
                           "press the site's Submit button and click “I applied”.")
     elif so_far["status"] == "done":
         del ai_still_answering[tab]
         left = [item["label"][:50] for item in so_far["left_for_you"]][:6]
+        print(f"  {seconds_since(waiting['sent_at'])}  the AI is done: {len(so_far['answers'])} of {so_far['fields_total']} answered"
+              + (f"; no answer for: {'; '.join(left)}" if left else ""))
         message = (f"{title}: the AI answered {len(so_far['answers'])} of {so_far['fields_total']} question(s), outlined in "
                    "orange: check them." + (f" Left for you: {'; '.join(left)}." if left else "") +
                    " Then it's sent: by you (press the site's Submit button), or by itself when that's on in Settings.")
         show_message(tab, message)
-        print("  " + message)
     elif new_answers or so_far["status"] == "answering":
         show_message(tab, f"{title}: the AI is answering… {so_far['fields_done']} of {so_far['fields_total']} question(s) "
                           f"done{', filled the new ones (orange)' if new_answers else ''}. You can type meanwhile.")

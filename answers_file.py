@@ -14,6 +14,8 @@ import ctypes
 import hashlib
 from pathlib import Path
 
+import local_answers
+
 HELPER_FOLDER = Path(__file__).resolve().parent
 LAST_WRITTEN_FILE = HELPER_FOLDER / ".answers-file-state"     # checksum of what the helper wrote last
 FILE_NAME = "Job Finder answers.txt"
@@ -86,7 +88,11 @@ def sync_answers_file(session, server_address: str) -> None:
                 print(f"Sent your changes in “{FILE_NAME}” to the site ({response.json()['entries']} answers).")
         response = session.get(f"{server_address}/api/helper/answers-map", timeout=30)
         response.raise_for_status()
-        new_text = file_text_for(response.json()["entries"])
+        site_entries = response.json()["entries"]
+        changed = local_answers.answers_map.take_the_sites_map(site_entries)   # this PC's map (answers-map.json)
+        if changed:
+            print(f"Answers map on this PC: {changed} new or changed from the site ({len(local_answers.answers_map.entries)} in all).")
+        new_text = file_text_for(site_entries)
         if not path.exists() or path.read_text(encoding="utf-8-sig") != new_text:
             path.write_text(new_text, encoding="utf-8")
         LAST_WRITTEN_FILE.write_text(checksum_of_text(new_text), encoding="utf-8")

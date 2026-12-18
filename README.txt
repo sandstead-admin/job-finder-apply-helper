@@ -34,3 +34,8 @@ BY ITSELF: with "Send applications by itself" on (Settings), the helper fills ea
 presses the site's Submit / Next button, and marks the job "applied" when the site says thank you. Without it, you
 press Submit and the helper still notices the thank-you page (no "I applied" click needed). Drop-downs made by web
 frameworks (React-Select, MUI, select2, Workday...) are opened, read and answered too.
+
+THE TERMINAL shows, for each form: the empty questions it read (type, label, choices), what it filled from the
+answers map on this PC (and why: same question, keywords, or how close), what it sent to the site and when, and
+each answer as it arrives with the seconds since sending. The map on this PC is answers-map.json in this folder:
+it takes the site's map at every sync and every answer the site, the AI or you give, and is never overwritten.

@@ -1,0 +1,143 @@
+"""Your answers map on this PC: answers-map.json in the helper folder (the updater never replaces it).
+
+Before the helper sends a form's questions to the site (and its AI), it looks here first. A question is
+answered at once, with no network and no AI, when an entry is:
+  1. the SAME question (case and punctuation don't count),
+  2. an entry whose KEYWORDS are all in the question ("notice period" fits "What is your notice period?"),
+     or a saved question whose telling words (3 or more) are all in this one,
+  3. a CLOSE question: a score from 0 to 1 that mixes the words they share (Jaccard) and how alike
+     the two texts are letter by letter (difflib); at least CLOSE_ENOUGH counts.
+The answer must also fit the field: for a drop-down or radio buttons it must be (close to) one of its choices.
+
+The map grows by itself: it takes the site's answers map at every sync, and every answer the site or
+the AI sends back, and what you type into forms. Your own answers ('you') are never replaced by others.
+"""
+import difflib
+import json
+import re
+from pathlib import Path
+
+import form_filling
+
+MAP_FILE = Path(__file__).resolve().parent / "answers-map.json"
+CLOSE_ENOUGH = 0.75
+STOP_WORDS = set("""a an the and or of to in on at for with by from as is are was be been do does did have has
+had will would can could should may might your you yours we our us i me my this that these those it its
+what which who whom how when where why if any please there their they them than then here about into
+select choose enter type current currently der die das und oder ein eine ist sind sie ihr ihre bitte zu
+mit für von le la les de des du et ou un une est vous votre vos""".split())
+SOURCE_RANK = {"you": 3, "default": 2, "site": 1, "ai": 1}
+
+
+def question_key(question: str) -> str:
+    """'First name *' and 'first name:' are the same question."""
+    return re.sub(r"[^\w]+", " ", (question or "").lower()).strip()
+
+
+def word_stem(word: str) -> str:
+    """'expectations' -> 'expectation'; 'authorised' -> 'authorized' (British and American spelling)."""
+    word = re.sub(r"is(e|ed|es|ing|ation)$", r"iz\1", word) if len(word) > 5 else word
+    return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
+
+
+def telling_words(text: str) -> set[str]:
+    """The words that carry the question's meaning: 'What is your notice period?' -> {'notice', 'period'}."""
+    return {word_stem(word) for word in question_key(text).split() if word not in STOP_WORDS and len(word) > 1}
+
+
+def answer_for_field(field: dict, answer: str) -> str:
+    """The answer as it can go into this field, or '' when it doesn't fit (e.g. not one of its choices)."""
+    answer = (answer or "").strip()
+    if not answer:
+        return ""
+    if field["type"] == "checkbox":
+        return answer if re.fullmatch(r"(?i)yes|no|ja|nein|true|false", answer) else ""
+    if field.get("options"):
+        return form_filling.best_choice(field["options"], answer)
+    if field["type"] == "number":
+        number = re.search(r"\d+(\.\d+)?", answer)
+        return number.group(0) if number else ""
+    return answer
+
+
+class LocalAnswersMap:
+    def __init__(self, path: Path = MAP_FILE):
+        self.path = path
+        self.entries: list[dict] = []          # {"question", "keywords", "answer", "source"}
+        try:
+            self.entries = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            self.entries = []
+
+    def save(self) -> None:
+        try:
+            self.path.write_text(json.dumps(self.entries, ensure_ascii=False, indent=1), encoding="utf-8")
+        except OSError as error:
+            print(f"  (couldn't save {self.path.name}: {error})")
+
+    def learn(self, question: str, answer: str, source: str, keywords: str = "", save: bool = True) -> bool:
+        """Adds or changes one entry. Returns True when the map changed."""
+        key = question_key(question)
+        answer = (answer or "").strip()
+        if not key or not answer:
+            return False
+        for entry in self.entries:
+            if question_key(entry["question"]) == key:
+                if entry["answer"] == answer or SOURCE_RANK.get(source, 0) < SOURCE_RANK.get(entry["source"], 0):
+                    return False                     # the same, or a better source answered it already
+                entry.update(answer=answer, source=source, keywords=keywords or entry.get("keywords", ""))
+                break
+        else:
+            self.entries.append({"question": question.strip(), "keywords": keywords, "answer": answer, "source": source})
+        if save:
+            self.save()
+        return True
+
+    def take_the_sites_map(self, site_entries: list[dict]) -> int:
+        """The site's answers map (Account / CVs page, Desktop file) into this PC's map. Returns how many changed."""
+        changed = sum(self.learn(entry.get("question") or entry["keywords"], entry["answer"],
+                                 "you" if entry.get("source") == "you" else entry.get("source", "site"),
+                                 keywords=entry.get("keywords", ""), save=False)
+                      for entry in site_entries)
+        if changed:
+            self.save()
+        return changed
+
+    def best_answer(self, field: dict) -> tuple[str, str] | None:
+        """(the answer, how it was found) for this field, or None. Tries same question, keywords, close question."""
+        label = field["label"]
+        key = question_key(label)
+        label_words = telling_words(label)
+        best = None                                  # (score, answer, how)
+        for entry in self.entries:
+            value = answer_for_field(field, entry["answer"])
+            if not value:
+                continue
+            rank = SOURCE_RANK.get(entry["source"], 0) / 100          # a tie goes to your own answer
+            if question_key(entry["question"]) == key:
+                score, how = 1.0, "same question"
+            else:
+                entry_keywords = telling_words(entry.get("keywords", ""))
+                if entry_keywords and entry_keywords <= label_words:
+                    score, how = 0.9 + min(len(entry_keywords), 5) / 100, f'keywords "{entry["keywords"]}"'
+                elif len(telling_words(entry["question"])) >= 3 and telling_words(entry["question"]) <= label_words:
+                    # Every telling word of the saved question is in this one ("How many years of experience
+                    # with Python...?" holds "years experience python"). At least 3, so "Years of experience"
+                    # alone doesn't answer "Years of experience with Java".
+                    score, how = 0.85, f'holds every word of "{entry["question"][:50]}"'
+                else:
+                    entry_words = telling_words(entry["question"])
+                    if not entry_words or not label_words:
+                        continue
+                    shared = len(label_words & entry_words) / len(label_words | entry_words)
+                    alike = difflib.SequenceMatcher(None, key, question_key(entry["question"])).ratio()
+                    score = 0.6 * shared + 0.4 * alike
+                    if score < CLOSE_ENOUGH:
+                        continue
+                    how = f'close {score:.2f} to "{entry["question"][:50]}"'
+            if not best or score + rank > best[0]:
+                best = (score + rank, value, how)
+        return (best[1], best[2]) if best else None
+
+
+answers_map = LocalAnswersMap()
