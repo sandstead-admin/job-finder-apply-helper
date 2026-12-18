@@ -61,6 +61,8 @@ DESCRIBE_FIELDS_SCRIPT = """
   document.querySelectorAll("input, textarea, select").forEach((element, index) => {
     const type = (element.getAttribute("type") || element.tagName).toLowerCase();
     if (["hidden", "submit", "button", "reset", "image", "password", "checkbox", "radio"].includes(type)) return;
+    // A framework drop-down's search box: typing alone doesn't choose anything; the AI step opens and picks.
+    if (element.getAttribute("role") === "combobox" || /^(list|both)$/.test(element.getAttribute("aria-autocomplete") || "")) return;
     const box = element.getBoundingClientRect();
     const visible = type === "file" || (box.width > 0 && box.height > 0 && getComputedStyle(element).visibility !== "hidden");
     if (!visible) return;
@@ -242,9 +244,66 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
   const fields = [];
   const radioGroups = new Map();
   let number = 0;
+  // ---- Drop-downs made by JavaScript frameworks (React-Select, MUI, select2, Headless UI, Workday...):
+  // not a <select>, so found by their roles and classes. Their choices only appear once opened: the
+  // helper opens each one to read them (custom: true).
+  const shownText = (widget) => {
+    const box = widget.tagName === "INPUT"
+      ? (widget.closest("[class*='control'], [class*='Control'], [class*='container'], [class*='wrapper']") || widget.parentElement.parentElement || widget)
+      : widget;
+    const placeholder = box.querySelector("[class*='placeholder'], [class*='Placeholder']");
+    if (placeholder && visible(placeholder)) return "";
+    const value = clean((widget.tagName === "INPUT" ? widget.value + " " : "") + (box.innerText || box.textContent || ""));
+    return /^(select|choose|please|bitte|wählen|auswählen|start typing|type to search|search|--|—)/i.test(value) ? "" : value;
+  };
+  const widgets = new Set();
+  document.querySelectorAll("input[role=combobox], input[aria-autocomplete=list], input[aria-autocomplete=both]").forEach((input) => {
+    if (input.type !== "hidden" && visible(input) && !input.disabled) widgets.add(input);
+  });
+  document.querySelectorAll("[role=combobox]:not(input):not(select), [aria-haspopup=listbox]:not(input):not(select), " +
+                            ".select2-selection--single, .chosen-single, [data-automation-id=selectWidget]").forEach((element) => {
+    if (!visible(element) || element.getAttribute("aria-disabled") === "true") return;
+    if ([...widgets].some((input) => element.contains(input) || input.contains(element))) return;   // the input inside is used
+    if (element.closest("nav, header, footer, [role=search], [role=menubar]")) return;
+    widgets.add(element);
+  });
+  widgets.forEach((widget) => {
+    if (isOutsideTheApplication(widget) || shownText(widget)) return;          // outside, or already chosen
+    const container = widget.closest("[class*='container'], [class*='Container'], [class*='wrapper']") || widget.parentElement;
+    const nativeSelect = container && container.parentElement && container.parentElement.querySelector("select");
+    const ownLabel = clean(labelOf(widget).replace(/^(select|choose|please select|start typing)\\.*/i, ""));
+    const id = `${idPrefix}-${number++}`;
+    widget.setAttribute("data-job-finder-ai", id);
+    widget.setAttribute("data-job-finder-custom", "select");
+    fields.push({ id, label: fullLabel(widget, ownLabel, false), type: "select", options: [], custom: true,
+                  typing: widget.tagName === "INPUT",
+                  required: widget.getAttribute("aria-required") === "true" || !!(nativeSelect && nativeSelect.required) });
+  });
+  const insideAWidget = (element) => [...widgets].some((widget) => widget === element || widget.contains(element));
+  // ---- Radio buttons and checkboxes made of other elements (role="radio" / role="checkbox")
+  document.querySelectorAll("[role=radiogroup]").forEach((group) => {
+    const radios = [...group.querySelectorAll("[role=radio]")].filter(visible);
+    if (!radios.length || radios.some((radio) => radio.getAttribute("aria-checked") === "true")) return;
+    if (radios.some((radio) => radio.tagName === "INPUT") || isOutsideTheApplication(group)) return;   // real radios: below
+    const id = `${idPrefix}-${number++}`;
+    radios.forEach((radio) => radio.setAttribute("data-job-finder-ai", id));
+    const groupLabel = clean(group.getAttribute("aria-label") || labelOf(group)) || questionAround(group, "");
+    fields.push({ id, label: looksTechnical(groupLabel, group) ? questionAround(group, "") || groupLabel : groupLabel,
+                  type: "radio", options: radios.map((radio) => clean(radio.innerText || radio.getAttribute("aria-label"))),
+                  required: group.getAttribute("aria-required") === "true" });
+  });
+  document.querySelectorAll("[role=checkbox]:not(input), [role=switch]:not(input)").forEach((box) => {
+    if (!visible(box) || box.getAttribute("aria-checked") === "true" || isOutsideTheApplication(box)) return;
+    const id = `${idPrefix}-${number++}`;
+    box.setAttribute("data-job-finder-ai", id);
+    const ownLabel = clean(box.getAttribute("aria-label") || labelOf(box) || box.innerText);
+    fields.push({ id, label: fullLabel(box, ownLabel, true), type: "checkbox", options: ["Yes", "No"],
+                  required: box.getAttribute("aria-required") === "true" });
+  });
   document.querySelectorAll("input, textarea, select").forEach((element) => {
     const type = (element.getAttribute("type") || element.tagName).toLowerCase();
     if (["hidden", "submit", "button", "reset", "image", "password", "file", "search"].includes(type)) return;
+    if (insideAWidget(element)) return;            // a framework drop-down's own search box: handled above
     if (element.disabled || element.readOnly || !visible(element) || isOutsideTheApplication(element)) return;
     if (type === "radio") {
       const groupName = element.name || element.id;
@@ -318,6 +377,20 @@ APPLY_AI_ANSWER_SCRIPT = """
     element.dispatchEvent(new Event("change", { bubbles: true }));
   };
   const first = elements[0];
+  if (first.getAttribute("data-job-finder-custom") === "select") return "custom";     // opened and clicked by Python
+  const role = first.getAttribute("role");
+  if (role === "radio") {
+    const wanted = clean(value);
+    const textOf = (element) => clean(element.innerText || element.getAttribute("aria-label"));
+    const radio = elements.find((element) => textOf(element) === wanted) || elements.find((element) => textOf(element).startsWith(wanted));
+    if (!radio) return false;
+    radio.click(); mark(radio); return true;
+  }
+  if (role === "checkbox" || role === "switch") {
+    if (!/^(yes|ja|true|oui|si)$/i.test(value.trim())) return false;
+    if (first.getAttribute("aria-checked") !== "true") first.click();
+    mark(first); return true;
+  }
   const type = (first.getAttribute("type") || first.tagName).toLowerCase();
   if (type === "radio") {
     if (elements.some((element) => element.checked)) return false;      // already answered
@@ -351,7 +424,18 @@ CURRENT_VALUES_SCRIPT = """
   document.querySelectorAll("[data-job-finder-ai]").forEach((element) => {
     const id = element.getAttribute("data-job-finder-ai");
     const type = (element.getAttribute("type") || element.tagName).toLowerCase();
-    if (type === "radio") {
+    const role = element.getAttribute("role");
+    if (element.getAttribute("data-job-finder-custom") === "select") {
+      const box = element.tagName === "INPUT"
+        ? (element.closest("[class*='control'], [class*='Control'], [class*='container']") || element.parentElement.parentElement)
+        : element;
+      const shown = (box.innerText || "").replace(/\\s+/g, " ").trim();
+      values[id] = /^(select|choose|please|bitte|--)/i.test(shown) ? "" : shown;
+    } else if (role === "radio") {
+      if (element.getAttribute("aria-checked") === "true") values[id] = (element.innerText || "").trim();
+    } else if (role === "checkbox" || role === "switch") {
+      values[id] = element.getAttribute("aria-checked") === "true" ? "Yes" : "";
+    } else if (type === "radio") {
       if (element.checked) {
         const label = element.closest("label") || (element.id && document.querySelector(`label[for="${CSS.escape(element.id)}"]`));
         values[id] = ((label && label.innerText) || element.value || "").trim();
@@ -369,6 +453,46 @@ CURRENT_VALUES_SCRIPT = """
 """
 
 
+# The choices of an open framework drop-down. They are often drawn elsewhere in the page (a "portal"),
+# so the whole page is searched, for the visible ones.
+OPEN_CHOICES_SCRIPT = """
+() => {
+  const selectors = "[role=option], [class*='__option'], [class*='-option']:not([class*='-options']), .select2-results__option, " +
+                    "li.active-result, [data-automation-id=promptOption], .MuiMenuItem-root, .MuiAutocomplete-option";
+  const seen = new Set();
+  const choices = [];
+  document.querySelectorAll(selectors).forEach((option) => {
+    const box = option.getBoundingClientRect();
+    const text = (option.innerText || option.textContent || "").replace(/\\s+/g, " ").trim();
+    if (!box.width || !box.height || !text || seen.has(text) || option.getAttribute("aria-disabled") === "true") return;
+    if (/^(no options|no results|loading|searching|keine|nothing found)/i.test(text)) return;
+    seen.add(text);
+    choices.push(text);
+  });
+  return choices.slice(0, 300);
+}
+"""
+MOST_CHOICES_SENT_TO_THE_AI = 80           # more (e.g. every country): the AI writes the answer, the helper searches it
+
+
+def choices_of_custom_drop_down(frame, field_id: str) -> list[str]:
+    """Opens a framework drop-down, reads its choices and closes it again."""
+    widget = frame.locator(f'[data-job-finder-ai="{field_id}"]').first
+    try:
+        widget.scroll_into_view_if_needed(timeout=3000)
+        widget.click(timeout=3000)
+        frame.wait_for_timeout(500)
+        choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
+    except Exception:
+        choices = []
+    try:
+        frame.page.keyboard.press("Escape")
+        frame.wait_for_timeout(150)
+    except Exception:
+        pass
+    return choices
+
+
 def fields_for_ai(page, scan_number: int) -> tuple[list[dict], str]:
     """The still-empty fields of every frame of the page, and the text of the form around them."""
     all_fields, page_texts = [], []
@@ -377,10 +501,65 @@ def fields_for_ai(page, scan_number: int) -> tuple[list[dict], str]:
             found = frame.evaluate(DESCRIBE_FIELDS_FOR_AI_SCRIPT, [f"p{scan_number}f{frame_number}", NOT_AN_APPLICATION_PATTERN])
         except Exception:
             continue
+        for field in found["fields"]:
+            if field.pop("custom", False):
+                choices = choices_of_custom_drop_down(frame, field["id"])
+                if len(choices) <= MOST_CHOICES_SENT_TO_THE_AI:
+                    field["options"] = choices
+                if not field["options"]:
+                    field["type"] = "text"           # a search-as-you-type list: the AI writes, we search it
+            field.pop("typing", None)
         if found["fields"]:
             all_fields += found["fields"]
             page_texts.append(found["page_text"])
     return all_fields, "\n".join(page_texts)[:1500]
+
+
+def best_choice(choices: list[str], value: str) -> str:
+    """The choice that is the answer: the same text, then one starting with it, then one containing it."""
+    wanted = " ".join(value.lower().split())
+    lowered = {choice: " ".join(choice.lower().split()) for choice in choices}
+    for test in (lambda text: text == wanted, lambda text: text.startswith(wanted), lambda text: wanted in text,
+                 lambda text: text in wanted and len(text) > 2):
+        found = [choice for choice in choices if test(lowered[choice])]
+        if found:
+            return min(found, key=len)
+    return ""
+
+
+def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
+    """Opens a framework drop-down (typing the answer when it searches as you type) and clicks the answer."""
+    widget = frame.locator(f'[data-job-finder-ai="{field_id}"]').first
+    try:
+        widget.scroll_into_view_if_needed(timeout=3000)
+        widget.click(timeout=3000)
+        frame.wait_for_timeout(400)
+        choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
+        choice = best_choice(choices, value)
+        typing_box = widget if widget.evaluate("element => element.tagName === 'INPUT'") else \
+            widget.locator("input:not([type=hidden])").first if widget.locator("input:not([type=hidden])").count() else None
+        if not choice and typing_box is not None:
+            typing_box.press_sequentially(value[:40], delay=40)     # search-as-you-type lists load their choices now
+            frame.wait_for_timeout(1200)
+            choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
+            choice = best_choice(choices, value) or (choices[0] if len(choices) == 1 else "")
+        if not choice:
+            frame.page.keyboard.press("Escape")
+            return False
+        frame.locator(
+            "[role=option], [class*='__option'], [class*='-option'], .select2-results__option, li.active-result, "
+            "[data-automation-id=promptOption], .MuiMenuItem-root, .MuiAutocomplete-option"
+        ).filter(has_text=choice).locator("visible=true").first.click(timeout=3000)
+        frame.wait_for_timeout(200)
+        widget.evaluate("""element => { const box = element.closest("[class*='control'], [class*='container']") || element;
+            box.style.outline = "2px solid #f59e0b"; box.title = "Filled by Job Finder's AI: check it"; }""")
+        return True
+    except Exception:
+        try:
+            frame.page.keyboard.press("Escape")
+        except Exception:
+            pass
+        return False
 
 
 def put_in_ai_answers(page, answers: dict) -> list[str]:
@@ -389,7 +568,10 @@ def put_in_ai_answers(page, answers: dict) -> list[str]:
     for field_id, value in answers.items():
         for frame in page.frames:
             try:
-                if frame.evaluate(APPLY_AI_ANSWER_SCRIPT, [field_id, value]):
+                result = frame.evaluate(APPLY_AI_ANSWER_SCRIPT, [field_id, value])
+                if result == "custom":
+                    result = choose_in_custom_drop_down(frame, field_id, value)
+                if result:
                     filled.append(field_id)
                     break
             except Exception:
@@ -450,3 +632,108 @@ def captcha_on_page(page) -> str:
         return page.evaluate(CAPTCHA_ON_PAGE_SCRIPT) or ""
     except Exception:
         return ""
+
+
+# ---------------------------------------------------------------- sending the form, and the site's "thank you"
+# The site's own confirmation once an application was sent (the person no longer clicks "I applied").
+APPLICATION_SENT_PATTERN = (
+    r"thank(s| you) for (applying|your application|submitting)|application (has been |was )?"
+    r"(received|submitted|sent|complete)|we (have|'ve) received your application|successfully (applied|submitted)|"
+    r"you (have )?applied|bewerbung (ist |wurde )?(eingegangen|erhalten|versendet|gesendet|abgeschickt)|"
+    r"vielen dank für (ihre|deine) bewerbung|candidature (a bien été |a été )?(envoyée|reçue|transmise)|"
+    r"merci pour votre candidature|تم (استلام|إرسال) (طلبك|طلب)|شكرا (لك )?على (التقديم|تقديمك)")
+
+
+def application_sent(page) -> bool:
+    """True when a page or frame shows the site's confirmation that the application went through."""
+    for frame in page.frames:
+        try:
+            text = frame.evaluate("() => document.body ? document.body.innerText.slice(0, 4000) : ''")
+        except Exception:
+            continue
+        if re.search(APPLICATION_SENT_PATTERN, text, re.IGNORECASE):
+            return True
+    return False
+
+
+# The form's own Send button (or "Next" on a form with steps): marked so Python can click it.
+SEND_BUTTON_SCRIPT = """
+() => {
+  const sendWords = /submit|send|apply|bewerb|absenden|abschicken|senden|envoyer|postuler|finish|complete|done|تقديم|إرسال/i;
+  const nextWords = /^(next|continue|weiter|suivant|save (and|&) continue|review|proceed|التالي)/i;
+  const notThese = /linkedin|indeed|google|facebook|xing|seek|sign ?in|log ?in|register|create account|save (for later|job)|back|zurück|cancel|abbrechen|upload|attach|subscribe|alert|share|print|withdraw|delete|remove/i;
+  const visible = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+  const candidates = [...document.querySelectorAll("button, input[type=submit], [role=button], a.button, a[class*='btn']")]
+    .filter((element) => visible(element) && !element.disabled && element.getAttribute("aria-disabled") !== "true")
+    .map((element) => ({ element, text: (element.innerText || element.value || element.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim() }))
+    .filter(({ text }) => text && text.length < 60 && !notThese.test(text));
+  const inTheForm = (element) => !!element.closest("form") || !!document.querySelector("[data-job-finder-ai]");
+  const pick = candidates.find(({ element, text }) => sendWords.test(text) && (element.type === "submit" || inTheForm(element)))
+    || candidates.find(({ element }) => element.type === "submit" && element.closest("form") && element.closest("form").querySelector("[data-job-finder-ai], input[type=email]"))
+    || candidates.find(({ text }) => nextWords.test(text));
+  document.querySelectorAll("[data-job-finder-send]").forEach((element) => element.removeAttribute("data-job-finder-send"));
+  if (!pick) return "";
+  pick.element.setAttribute("data-job-finder-send", "1");
+  return pick.text;
+}
+"""
+
+# Required fields still empty (their questions), after everything was filled.
+EMPTY_REQUIRED_SCRIPT = """
+() => {
+  const visible = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+  const empty = [];
+  document.querySelectorAll("input[required], textarea[required], select[required], [aria-required=true]").forEach((element) => {
+    if (!visible(element) || element.type === "hidden") return;
+    const isEmpty = element.type === "checkbox" ? !element.checked
+      : element.type === "radio" ? !document.querySelector(`input[name="${CSS.escape(element.name)}"]:checked`)
+      : !(element.value || "").trim() && !(element.innerText || "").trim();
+    if (isEmpty) empty.push((element.getAttribute("aria-label") || element.name || element.id || element.type || "").slice(0, 60));
+  });
+  return [...new Set(empty)];
+}
+"""
+
+
+def click_send_button(page) -> str:
+    """Clicks the form's Send (or Next) button in whichever frame has one. Returns its text, or ''."""
+    for frame in page.frames:
+        try:
+            button_text = frame.evaluate(SEND_BUTTON_SCRIPT)
+            if button_text:
+                frame.locator("[data-job-finder-send]").first.click(timeout=5000)
+                return button_text
+        except Exception:
+            continue
+    return ""
+
+
+def empty_required_fields(page) -> list[str]:
+    empty = []
+    for frame in page.frames:
+        try:
+            empty += frame.evaluate(EMPTY_REQUIRED_SCRIPT)
+        except Exception:
+            continue
+    return empty
+
+
+HAS_QUESTIONS_SCRIPT = """
+() => [...document.querySelectorAll("input, select, textarea, [role=combobox], [role=radiogroup], [aria-haspopup=listbox]")]
+  .some((element) => {
+    if (/^(hidden|submit|button|reset|image|search|password)$/i.test(element.type || "")) return false;
+    const box = element.getBoundingClientRect();
+    return box.width > 0 && box.height > 0 && !element.closest("header, nav, footer, [role=search]");
+  })
+"""
+
+
+def has_questions(page) -> bool:
+    """True when the page has any question to answer: the next step of a form that started earlier."""
+    for frame in page.frames:
+        try:
+            if frame.evaluate(HAS_QUESTIONS_SCRIPT):
+                return True
+        except Exception:
+            continue
+    return False

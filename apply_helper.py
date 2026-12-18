@@ -157,11 +157,16 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     ai_still_answering = {}                          # tab -> the AI request whose answers are still coming
     scan_number = 0
     human_check_seen_at = {}                         # tab -> when a "checking your browser" page was first seen
+    by_itself = bool(application.get("apply_by_itself") and server)   # Settings: "Send applications by itself"
+    started_at = time.monotonic()
+    last_change_at = {}                              # tab -> when its form last changed (filled, next step)
+    tabs_with_a_form = set()
+    send_clicks = {}                                 # page address -> times its Send/Next button was clicked
     while answers.empty():
         application_tabs = [tab for tab in browser_context.pages if tab is not first_tab and not tab.is_closed()]
         if not application_tabs:
             return "closed", "All the job's tabs were closed before an answer."
-        if application.get("skip_captcha_sites") and server:
+        if (application.get("skip_captcha_sites") or by_itself) and server:      # nobody there to solve it
             captcha = captcha_to_skip(application_tabs, application, human_check_seen_at)
             if captcha:
                 address, captcha_kind = captcha
@@ -178,7 +183,10 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 if checked_signatures.get(tab) == signature:
                     continue                          # nothing new on this tab
                 checked_signatures[tab] = signature
-                if form_filling.page_has_a_form(tab):
+                last_change_at[tab] = time.monotonic()
+                # The form, or a later step of it (no name or email there, only more questions)
+                if form_filling.page_has_a_form(tab) or (tab in tabs_with_a_form and form_filling.has_questions(tab)):
+                    tabs_with_a_form.add(tab)
                     filled = form_filling.fill_form(tab, application["profile"], str(cv_path))
                     everything_filled += [item for item in filled if item not in everything_filled]
                     tab.bring_to_front()
@@ -187,8 +195,11 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                         scan_number += 1
                         message += " " + fill_the_rest_with_ai(tab, server, application, scan_number, asked_the_ai,
                                                                question_of_field, ai_value_of_field, ai_still_answering)
-                    message += (" Check everything, fill the rest and press the site's Submit button yourself, then "
-                                "click “I applied”. If there's a next step, I'll fill that too.")
+                    if by_itself:
+                        message += " Sending it by myself once everything is in."
+                    else:
+                        message += (" Check everything, fill the rest and press the site's Submit button yourself, then "
+                                    "click “I applied”. If there's a next step, I'll fill that too.")
                     show_message(tab, message)
                     print("  " + message)
                     checked_signatures[tab] = form_filling.form_signature(tab)
@@ -217,6 +228,19 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                                              if value and field_id in question_of_field})
             except Exception:
                 pass
+        # The site's thank-you page: the application went through (no "I applied" click needed).
+        if everything_filled or send_clicks:
+            # ...and the form is gone from that page (a form still there may just greet the person).
+            if any(form_filling.application_sent(tab) and not form_filling.page_has_a_form(tab)
+                   for tab in application_tabs if not tab.is_closed()):
+                answers.put(("applied", "The site confirmed the application" + (" (sent by the helper)." if send_clicks else ".")))
+                continue
+        if by_itself:
+            outcome = send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_change_at,
+                                     send_clicks, checked_signatures, started_at, title)
+            if outcome:
+                answers.put(outcome)
+                continue
         try:
             # Waiting inside Playwright (not time.sleep) lets the bar's buttons reach this program.
             first_tab.wait_for_timeout(SECONDS_BETWEEN_PAGE_CHECKS * 1000)
@@ -236,6 +260,41 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
             print(f"  Couldn't save your answers ({type(error).__name__}).")
     close_job_tabs(browser_context, first_tab)
     return answer
+
+
+MOST_MINUTES_PER_JOB_BY_ITSELF = 15
+MINUTES_TO_FIND_A_FORM_BY_ITSELF = 3
+SECONDS_QUIET_BEFORE_SENDING = 4         # the form hasn't changed for this long (answers in, next step loaded)
+MOST_SEND_CLICKS_PER_PAGE = 3
+
+
+def send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_change_at, send_clicks,
+                   checked_signatures, started_at, title) -> tuple[str, str] | None:
+    """With "Send applications by itself" on: once a form is filled and the AI's answers are in, click its
+    Send (or Next) button. Returns (status, note) when the job is over without a thank-you page."""
+    minutes = (time.monotonic() - started_at) / 60
+    if minutes > MOST_MINUTES_PER_JOB_BY_ITSELF:
+        return "failed", f"Not sent by itself within {MOST_MINUTES_PER_JOB_BY_ITSELF} minutes; apply by hand."
+    if not tabs_with_a_form and minutes > MINUTES_TO_FIND_A_FORM_BY_ITSELF:
+        return "skipped", "No application form found by itself (the site may need you to sign in)."
+    for tab in application_tabs:
+        if tab.is_closed() or tab not in tabs_with_a_form or tab in ai_still_answering:
+            continue
+        if time.monotonic() - last_change_at.get(tab, 0) < SECONDS_QUIET_BEFORE_SENDING:
+            continue
+        clicks_here = send_clicks.get(tab.url, 0)
+        if clicks_here >= MOST_SEND_CLICKS_PER_PAGE:
+            empty = form_filling.empty_required_fields(tab)
+            return "failed", ("The site didn't take the form" +
+                              (f"; still empty: {', '.join(empty[:5])}" if empty else "") + ". Apply by hand.")
+        button_text = form_filling.click_send_button(tab)
+        if button_text:
+            send_clicks[tab.url] = clicks_here + 1
+            print(f"  Clicked “{button_text}” by myself.")
+            show_message(tab, f"{title}: clicked “{button_text}” by myself.")
+            last_change_at[tab] = time.monotonic()
+            checked_signatures.pop(tab, None)        # look at the page again: a next step, errors, or thank you
+    return None
 
 
 SECONDS_A_HUMAN_CHECK_MAY_TAKE = 12      # "Checking your browser..." pages often let you through by themselves
@@ -329,7 +388,7 @@ def put_in_new_ai_answers(tab, server, title: str, ai_still_answering: dict, ai_
         left = [item["label"][:50] for item in so_far["left_for_you"]][:6]
         message = (f"{title}: the AI answered {len(so_far['answers'])} of {so_far['fields_total']} question(s), outlined in "
                    "orange: check them." + (f" Left for you: {'; '.join(left)}." if left else "") +
-                   " Then press the site's Submit button yourself and click “I applied”.")
+                   " Then it's sent: by you (press the site's Submit button), or by itself when that's on in Settings.")
         show_message(tab, message)
         print("  " + message)
     elif new_answers or so_far["status"] == "answering":

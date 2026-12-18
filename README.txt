@@ -29,3 +29,8 @@ Edge keeps a separate profile in the browser-profile folder, so sites you log in
 CAPTCHAS: with "Skip sites with a CAPTCHA" on (the site's Settings page), the helper skips a job as soon as a
 CAPTCHA shows ("I'm not a robot", a picture puzzle, "verify you are human"), marks that site's domain, and every
 queued job going to that domain is skipped too. Off: it stays on the page for you to solve the CAPTCHA.
+
+BY ITSELF: with "Send applications by itself" on (Settings), the helper fills each form, waits for the AI's answers,
+presses the site's Submit / Next button, and marks the job "applied" when the site says thank you. Without it, you
+press Submit and the helper still notices the thank-you page (no "I applied" click needed). Drop-downs made by web
+frameworks (React-Select, MUI, select2, Workday...) are opened, read and answered too.
