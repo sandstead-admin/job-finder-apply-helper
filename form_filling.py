@@ -9,6 +9,7 @@ Rules, on purpose:
 - What a field is for is guessed from its label, name, id, placeholder and autocomplete words, in
   English and German (most of the starting job sites are German). Change FIELD_WORDS to teach it more.
 """
+import json
 import re
 
 import recording
@@ -610,6 +611,45 @@ OPEN_CHOICES_SCRIPT = """
 MOST_CHOICES_SENT_TO_THE_AI = 80           # more (e.g. every country): the AI writes the answer, the helper searches it
 
 
+def remember_choices(widget, choices: list[str]) -> None:
+    """Kept on the drop-down, so the next look sends its question with its choices, even if it opens slowly."""
+    try:
+        widget.evaluate("(element, choices) => element.setAttribute('data-job-finder-choices', JSON.stringify(choices))",
+                        choices[:MOST_CHOICES_SENT_TO_THE_AI])
+    except Exception:
+        pass
+
+
+def remembered_choices(frame, field_id: str) -> list[str]:
+    try:
+        saved = frame.locator(f'[data-job-finder-ai="{field_id}"]').first.get_attribute("data-job-finder-choices", timeout=1000)
+        return json.loads(saved) if saved else []
+    except Exception:
+        return []
+
+
+REFUSAL_WORDS = re.compile(r"(?i)prefer not|rather not|decline|don.t wish|do not wish|not to say|not to answer|not disclose")
+OTHER_CHOICE = re.compile(r"(?i)^(other|others|something else|another|else|sonstige|andere|autre)\b")
+
+
+def nearest_choice(choices: list[str], value: str) -> str:
+    """When the answer isn't one of the choices: the choice sharing the most words with it; a refusal
+    ("I prefer not to answer") takes the list's own refusal, else "Other"; nothing close: "Other" if there is one."""
+    found = best_choice(choices, value)
+    if found:
+        return found
+    if REFUSAL_WORDS.search(value):
+        refusal = next((choice for choice in choices if REFUSAL_WORDS.search(choice)), "")
+        if refusal:
+            return refusal
+    else:
+        value_words = set(re.findall(r"\w{3,}", value.lower()))
+        shared = max(choices, key=lambda choice: len(value_words & set(re.findall(r"\w{3,}", choice.lower()))), default="")
+        if shared and value_words & set(re.findall(r"\w{3,}", shared.lower())):
+            return shared
+    return next((choice for choice in choices if OTHER_CHOICE.search(choice.strip())), "")
+
+
 def choices_of_custom_drop_down(frame, field_id: str) -> list[str]:
     """Opens a framework drop-down, reads its choices and closes it again."""
     widget = frame.locator(f'[data-job-finder-ai="{field_id}"]').first
@@ -618,8 +658,14 @@ def choices_of_custom_drop_down(frame, field_id: str) -> list[str]:
         widget.click(timeout=3000)
         frame.wait_for_timeout(500)
         choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
+        if not choices:                              # slow lists, or lists that open with the arrow key
+            frame.page.keyboard.press("ArrowDown")
+            frame.wait_for_timeout(1000)
+            choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
     except Exception:
         choices = []
+    if choices:
+        remember_choices(widget, choices)
     try:
         frame.page.keyboard.press("Escape")
         frame.wait_for_timeout(150)
@@ -638,7 +684,7 @@ def fields_for_ai(page, scan_number: int) -> tuple[list[dict], str]:
             continue
         for field in found["fields"]:
             if field.pop("custom", False):
-                choices = choices_of_custom_drop_down(frame, field["id"])
+                choices = choices_of_custom_drop_down(frame, field["id"]) or remembered_choices(frame, field["id"])
                 if len(choices) <= MOST_CHOICES_SENT_TO_THE_AI:
                     field["options"] = choices
                 if not field["options"]:
@@ -678,6 +724,25 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
             frame.wait_for_timeout(1200)
             choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
             choice = best_choice(choices, value) or (choices[0] if len(choices) == 1 else "")
+            if not choice:
+                # The answer isn't in the list (e.g. "I prefer not to answer" learned from a text field): take the
+                # typing out, read the whole list and take the nearest choice instead of typing it again and again.
+                typing_box.press("Control+a")
+                typing_box.press("Backspace")
+                frame.wait_for_timeout(300)
+                choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
+                if not choices:
+                    frame.page.keyboard.press("ArrowDown")
+                    frame.wait_for_timeout(800)
+                    choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
+                choice = nearest_choice(choices, value)
+                if choices:
+                    remember_choices(widget, choices)
+                if choice:
+                    print(f"     (“{value[:40]}” isn't a choice there: took “{choice}”)")
+        elif choices and not choice:
+            choice = nearest_choice(choices, value)
+            remember_choices(widget, choices)
         if not choice:
             frame.page.keyboard.press("Escape")
             return False

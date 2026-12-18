@@ -27,6 +27,7 @@ from playwright.sync_api import sync_playwright
 
 import form_filling
 import answers_file
+import job_report
 import local_answers
 import recording
 from local_answers import answers_map
@@ -120,6 +121,12 @@ class JobFinderServer:
                                      json={"url": address, "captcha_kind": captcha_kind}, timeout=30)
         response.raise_for_status()
         return response.json()
+
+    def report_failed_form(self, application_id: int, report: dict) -> None:
+        """The site's Failed forms page: questions, answers, what stayed empty, the last page, what was printed."""
+        response = self.session.post(f"{self.server_address}/api/helper/applications/{application_id}/failure",
+                                     json=report, timeout=30)
+        response.raise_for_status()
 
     def set_status(self, application_id: int, status: str, note: str = "") -> None:
         self.session.put(f"{self.server_address}/api/helper/applications/{application_id}",
@@ -228,6 +235,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 # The form, or a later step of it (no name or email there, only more questions)
                 if form_filling.page_has_a_form(tab) or (tab in tabs_with_a_form and form_filling.has_questions(tab)):
                     tabs_with_a_form.add(tab)
+                    job_report.page_url = tab.url
                     filled = form_filling.fill_form(tab, application["profile"], str(cv_path))
                     everything_filled += [item for item in filled if item not in everything_filled]
                     tab.bring_to_front()
@@ -345,6 +353,7 @@ def send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_
         clicks_here = send_clicks.get(tab.url, 0)
         if clicks_here >= MOST_SEND_CLICKS_PER_PAGE:
             empty = form_filling.empty_required_fields(tab)
+            job_report.empty_fields = empty
             return "failed", ("The site didn't take the form" +
                               (f"; still empty: {', '.join(empty[:5])}" if empty else "") + ". Apply by hand.")
         button_text = form_filling.click_send_button(tab)
@@ -436,10 +445,14 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
     print(f"  Questions still empty on {tab.url[:90]} ({len(fields)}):")
     for field in fields:
         print(f"     {describe_field(field)}")
+        job_report.question(field)
 
     # 1. The answers map on this PC
     from_this_pc = {}
     for field in fields:
+        if known_answers.get(field["label"]) and field.get("options") and \
+                not form_filling.nearest_choice(field["options"], known_answers[field["label"]]):
+            known_answers.pop(field["label"])            # not one of its choices: the site picks from them
         if known_answers.get(field["label"]):
             from_this_pc[field["id"]] = (known_answers[field["label"]], "tried before: the page redrew it")
             continue
@@ -454,6 +467,9 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
                 print(f"     {field['label'][:70]}  ->  {value[:80]}   ({how})")
         filled_here = form_filling.put_in_ai_answers(tab, {field_id: value for field_id, (value, _) in from_this_pc.items()})
         for field in fields:
+            if field["id"] in from_this_pc:
+                job_report.question(field, from_this_pc[field["id"]][0], "answers map on this PC: " + from_this_pc[field["id"]][1],
+                                    field["id"] in filled_here)
             if field["id"] in filled_here:
                 question_of_field[field["id"]] = field["label"]
                 ai_value_of_field[field["id"]] = from_this_pc[field["id"]][0]
@@ -488,6 +504,8 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
         answers_map.save()
     filled_ids = form_filling.put_in_ai_answers(tab, site_answer["answers"])
     for field in fields:
+        if field["id"] in site_answer["answers"]:
+            job_report.question(field, site_answer["answers"][field["id"]], "site (saved answers, profile, CV)", field["id"] in filled_ids)
         if field["id"] in filled_ids or field["id"] not in site_answer["answers"]:
             already_asked.add(field["label"])           # filled, or left to the AI / the person
         else:
@@ -530,6 +548,8 @@ def put_in_new_ai_answers(tab, server, title: str, ai_still_answering: dict, ai_
         waiting["put_in"].update(new_answers)
         went_in = form_filling.put_in_ai_answers(tab, new_answers)
         for field_id, value in new_answers.items():
+            if label_of.get(field_id):
+                job_report.question({"label": label_of[field_id]}, value, "AI", field_id in went_in)
             if field_id not in went_in and label_of.get(field_id):
                 print(f"     (didn't go in: {label_of[field_id][:60]}; trying again on the next look)")
                 waiting["retry"][label_of[field_id]] = value
@@ -577,6 +597,7 @@ def main():
     parser.add_argument("--browser", default="msedge", choices=["msedge", "chrome"], help="which installed browser to use")
     arguments = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")     # so “quotes” show right in PowerShell
+    job_report.keep_what_is_printed()          # for the Failed forms page
 
     server = JobFinderServer(arguments.server, read_helper_key())
     server.next_application()          # checks the key before opening a browser (stops here if it's wrong)
@@ -617,13 +638,20 @@ def main():
                     answers.get()
                 try:
                     cv_path = server.download_cv(application["id"], cv_folder)
+                    job_report.start()
                     recording.turned_on = application.get("save_screenshots", True)
                     recording.start(application)
                     status, note = open_and_fill(browser_context, application, cv_path, answers, server)
                 except Exception as error:
                     status, note = "failed", f"{type(error).__name__}: {error}"[:400]
-                recording.finish(status, note)
+                recording_folder = recording.finish(status, note)
                 server.set_status(application["id"], status, note)
+                if status == "failed" or (status == "skipped" and "CAPTCHA" not in note):
+                    try:                                  # kept on the site's Failed forms page
+                        server.report_failed_form(application["id"], job_report.report(status, note, recording_folder))
+                        print("  Kept on the site's Failed forms page, with what it saw.")
+                    except Exception as error:
+                        print(f"  (couldn't send the failed form's details: {type(error).__name__})")
                 print(f"  -> {status}")
         except KeyboardInterrupt:
             print("Stopped.")

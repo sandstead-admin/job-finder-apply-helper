@@ -1,7 +1,10 @@
 """Low-resolution screenshots of each application, to make a video of what the helper did.
 
-Each application gets a folder in recordings/ (in the helper folder):
-    recordings/2026-12-18 0612 Staffbase - Staff Product Designer/
+Each application gets a folder in recordings/ (in the helper folder), sorted by how it ended:
+    recordings/applied/            the site confirmed it
+    recordings/captcha-skipped/    skipped for a CAPTCHA
+    recordings/failed-skipped/     failed, skipped for another reason, or closed (also on the site's Failed forms page)
+    recordings/applied/2026-12-18 0612 Staffbase - Staff Product Designer/
         0001.jpg, 0002.jpg ...   half-size JPEG screenshots (about 25-50 KB each)
         notes.txt                when each one was taken and what had just happened
         frames.txt               the list ffmpeg reads to make a video in real time
@@ -101,11 +104,38 @@ def shot_while_waiting(page) -> None:
         shot(page, "waiting")
 
 
-def finish(status: str, note: str) -> None:
-    """Writes frames.txt and notes.txt, and says how big the recording is."""
+RESULT_FOLDERS = ("applied", "captcha-skipped", "failed-skipped")
+
+
+def result_folder(status: str, note: str) -> str:
+    if status == "applied":
+        return "applied"
+    return "captcha-skipped" if "CAPTCHA" in note else "failed-skipped"
+
+
+def move_into_result_folder(folder: Path, status: str, note: str) -> Path:
+    """recordings/<name> -> recordings/<applied | captcha-skipped | failed-skipped>/<name>."""
+    target = RECORDINGS_FOLDER / result_folder(status, note) / folder.name
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            target = target.with_name(f"{target.name} ({time.strftime('%S')})")
+        shutil.move(str(folder), str(target))
+        return target
+    except OSError as error:
+        print(f"  (couldn't move the screenshots into {target.parent.name}: {error})")
+        return folder
+
+
+def finish(status: str, note: str) -> str:
+    """Writes frames.txt and notes.txt, moves the folder into its result folder, and starts the video.
+    Returns the folder's place under recordings/ (e.g. 'failed-skipped/2026-12-18 0612 ...'), or ''."""
     global _folder
     if _folder is None or not _frames:
-        return
+        if _folder is not None and not any(_folder.iterdir()):
+            _folder.rmdir()                          # nothing was shown: no empty folder
+        _folder = None
+        return ""
     lines = []
     for number, (moment, file_name, _) in enumerate(_frames):
         next_moment = _frames[number + 1][0] if number + 1 < len(_frames) else moment + 3
@@ -116,9 +146,12 @@ def finish(status: str, note: str) -> None:
         "\n".join(f"{moment:7.1f} s  {file_name}  {note}" for moment, file_name, note in _frames)
         + f"\n\nResult: {status}: {note}\n", encoding="utf-8")
     size = sum(path.stat().st_size for path in _folder.glob("*.jpg"))
-    print(f"  Screenshots: {len(_frames)} in {_frames[-1][0]:.0f} s, {size / 1024 / 1024:.1f} MB, in recordings/{_folder.name}")
-    make_video(_folder)
+    folder = move_into_result_folder(_folder, status, note)
     _folder = None
+    place = folder.relative_to(RECORDINGS_FOLDER).as_posix() if folder.is_relative_to(RECORDINGS_FOLDER) else folder.name
+    print(f"  Screenshots: {len(_frames)} in {_frames[-1][0]:.0f} s, {size / 1024 / 1024:.1f} MB, in recordings/{place}")
+    make_video(folder)
+    return place
 
 
 def picture_size(path: Path) -> tuple[int, int] | None:
@@ -169,11 +202,33 @@ def make_video(folder: Path) -> None:
     print("  Making video.mp4 there (ffmpeg).")
 
 
+def sort_old_recordings() -> int:
+    """At start: recordings made before the result folders existed go into them (read from notes.txt)."""
+    if not RECORDINGS_FOLDER.exists():
+        return 0
+    moved = 0
+    for folder in list(RECORDINGS_FOLDER.iterdir()):
+        if not folder.is_dir() or folder.name in RESULT_FOLDERS:
+            continue
+        notes = folder / "notes.txt"
+        result = notes.read_text(encoding="utf-8", errors="replace").rsplit("Result: ", 1)[-1] if notes.exists() else ""
+        status, _, note = result.partition(": ")
+        move_into_result_folder(folder, status.strip() or "failed", note)
+        moved += 1
+    return moved
+
+
+def all_recordings() -> list[Path]:
+    return [folder for result in RESULT_FOLDERS if (RECORDINGS_FOLDER / result).exists()
+            for folder in (RECORDINGS_FOLDER / result).iterdir() if folder.is_dir()]
+
+
 def make_missing_videos() -> int:
     """At start: a video for every recording that has none (e.g. the helper stopped, or ffmpeg failed before)."""
+    sort_old_recordings()
     if not shutil.which("ffmpeg") or not RECORDINGS_FOLDER.exists():
         return 0
-    missing = [folder for folder in RECORDINGS_FOLDER.iterdir() if (folder / "frames.txt").exists()
+    missing = [folder for folder in all_recordings() if (folder / "frames.txt").exists()
                and (not (folder / "video.mp4").exists() or (folder / "video.mp4").stat().st_size == 0)]
     for folder in missing:
         (folder / "video-error.txt").unlink(missing_ok=True)

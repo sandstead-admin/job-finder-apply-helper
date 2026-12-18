@@ -50,3 +50,8 @@ GOING SLOWLY AND RECORDING (Settings -> Applying on the site):
   By hand, inside the folder:
     ffmpeg -f concat -i frames.txt -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=10,format=yuv420p" -c:v libx264 -crf 32 video.mp4
   (the helper itself also fits every frame to one even size; it remakes missing or failed videos when it starts)
+
+RECORDINGS are sorted by how each application ended: recordings\applied, recordings\captcha-skipped and
+recordings\failed-skipped (failed, skipped for another reason, or closed). Old ones are sorted at the next start.
+FAILED FORMS (not CAPTCHAs) are also kept on the site's "Failed forms" page with the questions read, the answers and
+where they came from, whether each went in, what stayed empty, the last page and what the helper printed.
