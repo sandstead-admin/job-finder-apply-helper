@@ -121,6 +121,8 @@ def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
             element = frame.locator(f'[data-job-finder-field="{field["number"]}"]')
             try:
                 if field["type"] == "file":
+                    if not field["is_empty"]:
+                        continue                  # a file is there already: not again on every change of the page
                     looks_like_cv = any(_has_word(field["words"], word) for word in CV_FILE_WORDS)
                     looks_like_other = any(_has_word(field["words"], word) for word in NOT_A_CV_FILE_WORDS)
                     only_file_field = len(file_fields) == 1 and not looks_like_other

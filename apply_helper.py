@@ -105,6 +105,12 @@ class JobFinderServer:
         if answers:
             self.session.post(f"{self.server_address}/api/helper/saved-answers", json={"answers": answers}, timeout=30)
 
+    def current_settings(self) -> dict:
+        """Send by itself, skip CAPTCHA sites, the CAPTCHA domains: as they are on the site now."""
+        response = self.session.get(f"{self.server_address}/api/helper/settings", timeout=20)
+        response.raise_for_status()
+        return response.json()
+
     def captcha_found(self, address: str, captcha_kind: str) -> dict:
         """Marks the site as asking for a CAPTCHA; the site skips the person's other queued jobs there."""
         response = self.session.post(f"{self.server_address}/api/helper/captcha-found",
@@ -162,7 +168,19 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     last_change_at = {}                              # tab -> when its form last changed (filled, next step)
     tabs_with_a_form = set()
     send_clicks = {}                                 # page address -> times its Send/Next button was clicked
+    settings_read_at = time.monotonic()
     while answers.empty():
+        if server and time.monotonic() - settings_read_at > SECONDS_BETWEEN_SETTINGS_LOOKS:
+            # The person may turn "Send applications by itself" on (or off) while this job is open.
+            settings_read_at = time.monotonic()
+            try:
+                application.update(server.current_settings())
+                if bool(application.get("apply_by_itself")) != by_itself:
+                    by_itself = bool(application.get("apply_by_itself"))
+                    started_at = time.monotonic()      # its time limits count from now
+                    print(f"  Send applications by itself: {'on' if by_itself else 'off'} now.")
+            except Exception:
+                pass
         application_tabs = [tab for tab in browser_context.pages if tab is not first_tab and not tab.is_closed()]
         if not application_tabs:
             return "closed", "All the job's tabs were closed before an answer."
@@ -262,6 +280,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     return answer
 
 
+SECONDS_BETWEEN_SETTINGS_LOOKS = 30
 MOST_MINUTES_PER_JOB_BY_ITSELF = 15
 MINUTES_TO_FIND_A_FORM_BY_ITSELF = 3
 SECONDS_QUIET_BEFORE_SENDING = 4         # the form hasn't changed for this long (answers in, next step loaded)
