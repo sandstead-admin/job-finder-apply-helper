@@ -266,7 +266,11 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
     const labelledBy = element.getAttribute("aria-labelledby");
     if (labelledBy) labelledBy.split(/\\s+/).forEach((id) => { const part = document.getElementById(id); if (part) parts.push(part.innerText); });
     parts.push(element.getAttribute("aria-label") || "", element.placeholder || "");
-    return clean(parts.filter(Boolean).join(" ")) || clean(element.name) || clean(element.id);
+    const once = [];
+    parts.map(clean).filter(Boolean).forEach((part) => {
+      if (!once.some((kept) => kept.toLowerCase().includes(part.toLowerCase()))) once.push(part);
+    });
+    return once.join(" ") || clean(element.name) || clean(element.id);
   };
   const isOutsideTheApplication = (element) => {
     const form = element.closest("form");
@@ -316,10 +320,11 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
   // ---- Drop-downs made by JavaScript frameworks (React-Select, MUI, select2, Headless UI, Workday...):
   // not a <select>, so found by their roles and classes. Their choices only appear once opened: the
   // helper opens each one to read them (custom: true).
+  const widgetBox = (element) => element.tagName !== "INPUT" ? element :
+    (element.closest("[class*='__control'], [class*='-control']:not([class*='-controls']), [class*='MuiAutocomplete-root'], [class*='MuiInputBase-root']") ||
+     element.closest("[class*='container'], [class*='Container'], [class*='wrapper']") || element.parentElement.parentElement || element);
   const shownText = (widget) => {
-    const box = widget.tagName === "INPUT"
-      ? (widget.closest("[class*='control'], [class*='Control'], [class*='container'], [class*='wrapper']") || widget.parentElement.parentElement || widget)
-      : widget;
+    const box = widgetBox(widget);
     const placeholder = box.querySelector("[class*='placeholder'], [class*='Placeholder']");
     if (placeholder && visible(placeholder)) return "";
     const value = clean((widget.tagName === "INPUT" ? widget.value + " " : "") + (box.innerText || box.textContent || ""));
@@ -373,6 +378,7 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
     const type = (element.getAttribute("type") || element.tagName).toLowerCase();
     if (["hidden", "submit", "button", "reset", "image", "password", "file", "search"].includes(type)) return;
     if (insideAWidget(element)) return;            // a framework drop-down's own search box: handled above
+    if (element.getAttribute("aria-hidden") === "true" && element.tabIndex < 0) return;   // a drop-down's hidden stand-in
     if (element.disabled || element.readOnly || !visible(element) || isOutsideTheApplication(element)) return;
     if (type === "radio") {
       const groupName = element.name || element.id;
@@ -392,6 +398,18 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
       return;
     }
     if (type === "checkbox") {
+      const sameName = element.name ? [...document.querySelectorAll(`input[type=checkbox][name="${CSS.escape(element.name)}"]`)].filter(visible) : [];
+      if (sameName.length > 1) {
+        if (radioGroups.has("checkboxes:" + element.name)) return;
+        radioGroups.set("checkboxes:" + element.name, true);
+        if (sameName.some((box) => box.checked)) return;          // answered already
+        const id = `${idPrefix}-${number++}`;
+        sameName.forEach((box) => { box.setAttribute("data-job-finder-ai", id); box.setAttribute("data-job-finder-group", "1"); });
+        const question = clean(element.getAttribute("description") || "") ||
+          questionAround(sameName[0].closest("fieldset") || sameName[0].parentElement.parentElement, labelOf(element)) || element.name;
+        fields.push({ id, label: question, type: "select", options: sameName.map(labelOf), required: sameName.some((box) => box.required) });
+        return;
+      }
       if (element.checked) return;
       const id = `${idPrefix}-${number++}`;
       element.setAttribute("data-job-finder-ai", id);
@@ -468,6 +486,13 @@ APPLY_AI_ANSWER_SCRIPT = """
     if (!radio) return false;
     radio.click(); mark(radio.closest("label") || radio); return true;
   }
+  if (type === "checkbox" && first.getAttribute("data-job-finder-group")) {
+    const wanted = value.split(/\\s*[,;]\\s*/).map(clean).filter(Boolean);
+    const ticked = elements.filter((box) => wanted.some((part) => labelOf(box).startsWith(part) || part.startsWith(labelOf(box).trim())));
+    if (!ticked.length) return false;
+    ticked.forEach((box) => { if (!box.checked) box.click(); mark(box.closest("label") || box.parentElement || box); });
+    return true;
+  }
   if (type === "checkbox") {
     if (!/^(yes|ja|true|oui|si)$/i.test(value.trim())) return false;
     if (!first.checked) first.click();
@@ -489,15 +514,16 @@ APPLY_AI_ANSWER_SCRIPT = """
 # What is in the marked fields now (the person's own typing included), for saving their answers.
 CURRENT_VALUES_SCRIPT = """
 () => {
+  const widgetBox = (element) => element.tagName !== "INPUT" ? element :
+    (element.closest("[class*='__control'], [class*='-control']:not([class*='-controls']), [class*='MuiAutocomplete-root'], [class*='MuiInputBase-root']") ||
+     element.closest("[class*='container'], [class*='Container'], [class*='wrapper']") || element.parentElement.parentElement || element);
   const values = {};
   document.querySelectorAll("[data-job-finder-ai]").forEach((element) => {
     const id = element.getAttribute("data-job-finder-ai");
     const type = (element.getAttribute("type") || element.tagName).toLowerCase();
     const role = element.getAttribute("role");
     if (element.getAttribute("data-job-finder-custom") === "select") {
-      const box = element.tagName === "INPUT"
-        ? (element.closest("[class*='control'], [class*='Control'], [class*='container']") || element.parentElement.parentElement)
-        : element;
+      const box = widgetBox(element);
       const shown = (box.innerText || "").replace(/\\s+/g, " ").trim();
       values[id] = /^(select|choose|please|bitte|--)/i.test(shown) ? "" : shown;
     } else if (role === "radio") {
@@ -509,6 +535,11 @@ CURRENT_VALUES_SCRIPT = """
         const label = element.closest("label") || (element.id && document.querySelector(`label[for="${CSS.escape(element.id)}"]`));
         values[id] = ((label && label.innerText) || element.value || "").trim();
       }
+    } else if (type === "checkbox" && element.getAttribute("data-job-finder-group")) {
+      const label = element.id && document.querySelector(`label[for="${CSS.escape(element.id)}"]`);
+      const kept = values[id] ? values[id].split(", ") : [];
+      if (element.checked) kept.push(((label && label.innerText) || element.value || "").trim());
+      values[id] = kept.filter(Boolean).join(", ");
     } else if (type === "checkbox") {
       values[id] = element.checked ? "Yes" : "";
     } else if (element.tagName === "SELECT") {
@@ -619,8 +650,18 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
             "[role=option], [class*='__option'], [class*='-option'], .select2-results__option, li.active-result, "
             "[data-automation-id=promptOption], .MuiMenuItem-root, .MuiAutocomplete-option"
         ).filter(has_text=choice).locator("visible=true").first.click(timeout=3000)
-        frame.wait_for_timeout(200)
-        widget.evaluate("""element => { const box = element.closest("[class*='control'], [class*='container']") || element;
+        frame.wait_for_timeout(300)
+        if not frame.evaluate(CURRENT_VALUES_SCRIPT).get(field_id) and typing_box is not None:
+            typing_box.click(timeout=3000)
+            typing_box.press_sequentially(choice[:40], delay=30)
+            frame.wait_for_timeout(500)
+            typing_box.press("Enter")
+            frame.wait_for_timeout(300)
+        if not frame.evaluate(CURRENT_VALUES_SCRIPT).get(field_id):
+            print(f"  (couldn't choose “{choice}” in a drop-down: it stays empty)")
+            frame.page.keyboard.press("Escape")
+            return False
+        widget.evaluate("""element => { const box = element.closest("[class*='__control'], [class*='-control'], [class*='container']") || element;
             box.style.outline = "2px solid #f59e0b"; box.title = "Filled by Job Finder's AI: check it"; }""")
         return True
     except Exception:
@@ -736,10 +777,25 @@ SEND_BUTTON_SCRIPT = """
     .filter((element) => visible(element) && !element.disabled && element.getAttribute("aria-disabled") !== "true")
     .map((element) => ({ element, text: (element.innerText || element.value || element.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim() }))
     .filter(({ text }) => text && text.length < 60 && !notThese.test(text));
-  const inTheForm = (element) => !!element.closest("form") || !!document.querySelector("[data-job-finder-ai]");
-  const pick = candidates.find(({ element, text }) => sendWords.test(text) && (element.type === "submit" || inTheForm(element)))
-    || candidates.find(({ element }) => element.type === "submit" && element.closest("form") && element.closest("form").querySelector("[data-job-finder-ai], input[type=email]"))
-    || candidates.find(({ text }) => nextWords.test(text));
+  // The best Send button is in the same form as the filled fields, is a submit button and comes after the
+  // last field: not the "Apply" button at the top of a job page that only scrolls down to the form.
+  const filledFields = [...document.querySelectorAll("[data-job-finder-ai]")];
+  const lastField = filledFields[filledFields.length - 1];
+  const formsWithFields = new Set(filledFields.map((field) => field.closest("form")).filter(Boolean));
+  const scoreOf = ({ element, text }) => {
+    if (!sendWords.test(text) && !nextWords.test(text)) return -1;
+    let score = 0;
+    if (element.closest("form") && formsWithFields.has(element.closest("form"))) score += 4;
+    if (element.type === "submit") score += 2;
+    if (lastField && (lastField.compareDocumentPosition(element) & Node.DOCUMENT_POSITION_FOLLOWING)) score += 3;
+    if (sendWords.test(text)) score += 1;
+    return score;
+  };
+  let pick = null, bestScore = -1;
+  candidates.forEach((candidate) => {
+    const score = scoreOf(candidate);
+    if (score >= bestScore && score >= 0) { pick = candidate; bestScore = score; }    // a tie: the later one
+  });
   document.querySelectorAll("[data-job-finder-send]").forEach((element) => element.removeAttribute("data-job-finder-send"));
   if (!pick) return "";
   pick.element.setAttribute("data-job-finder-send", "1");
@@ -754,7 +810,12 @@ EMPTY_REQUIRED_SCRIPT = """
   const empty = [];
   document.querySelectorAll("input[required], textarea[required], select[required], [aria-required=true]").forEach((element) => {
     if (!visible(element) || element.type === "hidden") return;
-    const isEmpty = element.type === "checkbox" ? !element.checked
+    if (element.tagName === "INPUT" && (element.getAttribute("role") === "combobox" || element.getAttribute("aria-hidden") === "true")) {
+      const box = element.closest("[class*='__control'], [class*='-control'], [class*='select-shell'], [class*='MuiAutocomplete-root']");
+      if (box && /\\S/.test((box.innerText || "").replace(/^(select|choose|please select|bitte)\\S*/i, ""))) return;
+    }
+    const isEmpty = element.type === "checkbox"
+        ? !(element.checked || (element.name && document.querySelector(`input[type=checkbox][name="${CSS.escape(element.name)}"]:checked`)))
       : element.type === "radio" ? !document.querySelector(`input[name="${CSS.escape(element.name)}"]:checked`)
       : !(element.value || "").trim() && !(element.innerText || "").trim();
     if (isEmpty) empty.push((element.getAttribute("aria-label") || element.name || element.id || element.type || "").slice(0, 60));

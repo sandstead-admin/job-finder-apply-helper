@@ -309,7 +309,8 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
 
 SECONDS_BETWEEN_SETTINGS_LOOKS = 30
 MOST_MINUTES_PER_JOB_BY_ITSELF = 15
-SECONDS_BEFORE_LOOKING_AGAIN = 5         # a page without a form: its Apply button may still be drawing
+SECONDS_BEFORE_LOOKING_AGAIN = 5
+MOST_TRIES_PER_QUESTION = 3              # a page that redraws a field (e.g. after the CV is attached) gets it again         # a page without a form: its Apply button may still be drawing
 MINUTES_TO_FIND_A_FORM_BY_ITSELF = 3
 MINUTES_TO_FIND_A_FORM_WITH_YOU = 10     # "Send by itself" off: time for you to sign in or open the form
 SECONDS_QUIET_BEFORE_SENDING = 4         # the form hasn't changed for this long (answers in, next step loaded)
@@ -399,8 +400,14 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
     rest go to the site, which answers what it can at once; its AI's answers come later
     (put_in_new_ai_answers). Everything is printed in the terminal. Returns a line for the bar."""
     fields, page_text = form_filling.fields_for_ai(tab, scan_number)
-    already_asked = asked_the_ai.setdefault(tab, set())
+    already_asked = asked_the_ai.setdefault(tab, set())          # questions filled, or tried MOST_TRIES_PER_QUESTION times
+    tries = asked_the_ai.setdefault(("tries", tab), {})
+    known_answers = asked_the_ai.setdefault(("answers", tab), {})   # question -> answer already given for it
     fields = [field for field in fields if field["label"] and field["label"] not in already_asked]
+    for field in fields:
+        tries[field["label"]] = tries.get(field["label"], 0) + 1
+        if tries[field["label"]] >= MOST_TRIES_PER_QUESTION:
+            already_asked.add(field["label"])            # the page didn't take it: no more tries
     if not fields:
         return ""
     print(f"  Questions still empty on {tab.url[:90]} ({len(fields)}):")
@@ -410,6 +417,9 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
     # 1. The answers map on this PC
     from_this_pc = {}
     for field in fields:
+        if known_answers.get(field["label"]):
+            from_this_pc[field["id"]] = (known_answers[field["label"]], "tried before: the page redrew it")
+            continue
         found = answers_map.best_answer(field)
         if found:
             from_this_pc[field["id"]] = found
@@ -425,9 +435,13 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
                 question_of_field[field["id"]] = field["label"]
                 ai_value_of_field[field["id"]] = from_this_pc[field["id"]][0]
                 already_asked.add(field["label"])
-        fields = [field for field in fields if field["id"] not in filled_here]
+            elif field["id"] in from_this_pc:
+                print(f"     (didn't go in: {field['label'][:60]}; trying again on the next look)")
+                known_answers[field["label"]] = from_this_pc[field["id"]][0]
+        fields = [field for field in fields if field["id"] not in from_this_pc]
+    filled_from_this_pc = [field_id for field_id in from_this_pc if field_id in question_of_field and ai_value_of_field.get(field_id)]
     if not fields:
-        return f"Filled {len(from_this_pc)} from the answers map on this PC (orange: check them)."
+        return f"Filled {len(filled_from_this_pc)} from the answers map on this PC (orange: check them)." if filled_from_this_pc else ""
 
     # 2. The rest go to the site (its answers map, profile, CV, then its AI)
     print(f"  Sending {len(fields)} to the site at {time.strftime('%H:%M:%S')}:")
@@ -439,7 +453,6 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
     except Exception as error:
         print(f"  The site didn't answer ({type(error).__name__}: {error}).")
         return f"Couldn't ask the site for the other fields ({error})."
-    already_asked.update(field["label"] for field in fields)
     label_of = {field["id"]: field["label"] for field in fields}
     for field in fields:
         question_of_field[field["id"]] = field["label"]
@@ -451,8 +464,14 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
             answers_map.learn(label_of.get(field_id, ""), value, "site", save=False)
         answers_map.save()
     filled_ids = form_filling.put_in_ai_answers(tab, site_answer["answers"])
-    line = f"Filled {len(filled_ids) + len(from_this_pc)} from your answers, profile and CV (orange: check them)." \
-        if filled_ids or from_this_pc else ""
+    for field in fields:
+        if field["id"] in filled_ids or field["id"] not in site_answer["answers"]:
+            already_asked.add(field["label"])           # filled, or left to the AI / the person
+        else:
+            known_answers[field["label"]] = site_answer["answers"][field["id"]]
+            print(f"     (didn't go in: {field['label'][:60]}; trying again on the next look)")
+    line = f"Filled {len(filled_ids) + len(filled_from_this_pc)} from your answers, profile and CV (orange: check them)." \
+        if filled_ids or filled_from_this_pc else ""
     left = [item["label"] for item in site_answer["left_for_you"]][:6]
     if left:
         line += " Left for you: " + "; ".join(label[:50] for label in left) + "."
@@ -463,7 +482,8 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
                 print(f"     {field['label'][:90]}")
         ai_still_answering[tab] = {"request_id": site_answer["ai_request_id"], "put_in": set(filled_ids),
                                    "next_look": time.monotonic() + SECONDS_BETWEEN_AI_LOOKS, "fields": site_answer["ai_fields"],
-                                   "sent_at": sent_at, "label_of": label_of, "last_said": 0}
+                                   "sent_at": sent_at, "label_of": label_of, "last_said": 0, "retry": known_answers,
+                                   "asked": already_asked}
         line += (f" The AI is answering the other {site_answer['ai_fields']} question(s) (guessing where your CV doesn't "
                  "tell): they appear here as they're ready. You can type meanwhile; it never changes what you typed.")
     return line
@@ -485,8 +505,12 @@ def put_in_new_ai_answers(tab, server, title: str, ai_still_answering: dict, ai_
     if new_answers:
         ai_value_of_field.update(new_answers)
         waiting["put_in"].update(new_answers)
-        form_filling.put_in_ai_answers(tab, new_answers)
+        went_in = form_filling.put_in_ai_answers(tab, new_answers)
         for field_id, value in new_answers.items():
+            if field_id not in went_in and label_of.get(field_id):
+                print(f"     (didn't go in: {label_of[field_id][:60]}; trying again on the next look)")
+                waiting["retry"][label_of[field_id]] = value
+                waiting["asked"].discard(label_of[field_id])     # so the next look tries it again
             print(f"  {seconds_since(waiting['sent_at'])}  AI: {label_of.get(field_id, field_id)[:70]}  ->  {value[:80]}")
             answers_map.learn(label_of.get(field_id, ""), value, "ai", save=False)
         answers_map.save()
