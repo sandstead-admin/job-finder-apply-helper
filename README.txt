@@ -39,3 +39,13 @@ THE TERMINAL shows, for each form: the empty questions it read (type, label, cho
 answers map on this PC (and why: same question, keywords, or how close), what it sent to the site and when, and
 each answer as it arrives with the seconds since sending. The map on this PC is answers-map.json in this folder:
 it takes the site's map at every sync and every answer the site, the AI or you give, and is never overwritten.
+
+GOING SLOWLY AND RECORDING (Settings -> Applying on the site):
+- "Seconds between fields" (2 to start): the helper scrolls to each field, fills it, and waits that long, so you
+  can watch, judge and record it. 0 = as fast as it can. A running helper picks a change up within 30 seconds.
+- "Save screenshots of each application" (on): half-size screenshots after every field, new page and Send click,
+  and every 5 seconds while it waits, in recordings\<date time company - job>\ in this folder, with notes.txt
+  (what happened at each one) and frames.txt (the timings). About 20 KB a screenshot, 0.5-1.5 MB per application.
+  With ffmpeg installed (winget install Gyan.FFmpeg) it makes video.mp4 there by itself (about 0.2-0.6 MB).
+  By hand, inside the folder:
+    ffmpeg -f concat -i frames.txt -vf "fps=10,format=yuv420p" -c:v libx264 -crf 32 video.mp4

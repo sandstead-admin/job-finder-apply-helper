@@ -11,6 +11,8 @@ Rules, on purpose:
 """
 import re
 
+import recording
+
 # Profile field -> words that say an input is for it. Checked in this order; the first that fits wins.
 FIELD_WORDS = {
     "email":      ["email", "e-mail", "mail"],
@@ -121,6 +123,32 @@ def value_for(profile_field: str, profile: dict) -> str:
     return profile.get(profile_field, "")
 
 
+# Settings -> Applying -> "Seconds between fields": the helper waits this long after each field, and scrolls
+# to the next one first, so the person can watch, judge and record it. Set by apply_helper for each job.
+seconds_between_fields = 0.0
+
+
+def show_field(element) -> None:
+    """Scrolls the field into the middle of the window before it is filled (only when going slowly)."""
+    if seconds_between_fields <= 0:
+        return
+    try:
+        element.evaluate("element => element.scrollIntoView({ block: 'center', behavior: 'smooth' })")
+        element.page.wait_for_timeout(300)
+    except Exception:
+        pass
+
+
+def pause_after_field(page, note: str = "") -> None:
+    """A screenshot of the field just filled (recording.py), then the wait set in Settings."""
+    recording.shot(page, note)
+    if seconds_between_fields > 0:
+        try:
+            page.wait_for_timeout(seconds_between_fields * 1000)
+        except Exception:
+            pass
+
+
 def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
     """Fill what fits in every frame of the page. Returns what was filled, for the bar at the top."""
     filled = []
@@ -139,11 +167,15 @@ def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
                     if cv_file_path and (looks_like_cv or only_file_field) and "CV attached" not in filled:
                         element.set_input_files(cv_file_path)
                         filled.append("CV attached")
+                        print("     CV attached")
+                        pause_after_field(page, "CV attached")
                     elif cv_file_path and field["required"] and field["is_empty"]:
                         # A required upload for something else (cover letter, certificates, other documents):
                         # the CV goes there too for now, so the form can be sent.
                         element.set_input_files(cv_file_path)
                         filled.append("CV attached to a required upload")
+                        print("     CV attached to a required upload")
+                        pause_after_field(page, "CV attached to a required upload")
                     continue
                 if not field["is_empty"] or field["tag"] == "select":
                     continue
@@ -154,8 +186,11 @@ def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
                     profile_field = "phone"
                 value = value_for(profile_field, profile) if profile_field else ""
                 if value and field["tag"] != "textarea":
+                    show_field(element)
                     element.fill(value)
                     filled.append(profile_field.replace("_", " "))
+                    print(f"     {profile_field.replace('_', ' ')}  ->  {value[:60]}   (your profile)")
+                    pause_after_field(page, f"{profile_field.replace('_', ' ')} -> {value[:60]}")
             except Exception:
                 continue      # one awkward field mustn't stop the rest
     return filled
@@ -678,11 +713,16 @@ def put_in_ai_answers(page, answers: dict) -> list[str]:
     for field_id, value in answers.items():
         for frame in page.frames:
             try:
+                field = frame.locator(f'[data-job-finder-ai="{field_id}"]').first
+                if not field.count():
+                    continue
+                show_field(field)
                 result = frame.evaluate(APPLY_AI_ANSWER_SCRIPT, [field_id, value])
                 if result == "custom":
                     result = choose_in_custom_drop_down(frame, field_id, value)
                 if result:
                     filled.append(field_id)
+                    pause_after_field(page, f"answer -> {value[:60]}")
                     break
             except Exception:
                 continue

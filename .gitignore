@@ -5,3 +5,4 @@ __pycache__/
 *.pyc
 .update-download/
 answers-map.json
+recordings/

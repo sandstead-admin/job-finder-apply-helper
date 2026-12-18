@@ -28,6 +28,7 @@ from playwright.sync_api import sync_playwright
 import form_filling
 import answers_file
 import local_answers
+import recording
 from local_answers import answers_map
 import updating
 
@@ -166,6 +167,9 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     scan_number = 0
     human_check_seen_at = {}                         # tab -> when a "checking your browser" page was first seen
     by_itself = bool(application.get("apply_by_itself") and server)   # Settings: "Send applications by itself"
+    form_filling.seconds_between_fields = float(application.get("seconds_between_fields") or 0)
+    if form_filling.seconds_between_fields:
+        print(f"  Going slowly: {form_filling.seconds_between_fields:g} s between fields (Settings -> Applying).")
     started_at = time.monotonic()
     last_change_at = {}                              # tab -> when its form last changed (filled, next step)
     tabs_with_a_form = set()
@@ -180,6 +184,10 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
             settings_read_at = time.monotonic()
             try:
                 application.update(server.current_settings())
+                slowness = float(application.get("seconds_between_fields") or 0)
+                if slowness != form_filling.seconds_between_fields:
+                    form_filling.seconds_between_fields = slowness
+                    print(f"  Seconds between fields: {slowness:g} now.")
                 if bool(application.get("apply_by_itself")) != by_itself:
                     by_itself = bool(application.get("apply_by_itself"))
                     started_at = time.monotonic()      # its time limits count from now
@@ -189,6 +197,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
         application_tabs = [tab for tab in browser_context.pages if tab is not first_tab and not tab.is_closed()]
         if not application_tabs:
             return "closed", "All the job's tabs were closed before an answer."
+        recording.shot_while_waiting(application_tabs[-1])
         if (application.get("skip_captcha_sites") or by_itself) and server:      # nobody there to solve it
             captcha = captcha_to_skip(application_tabs, application, human_check_seen_at)
             if captcha:
@@ -206,6 +215,8 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 if checked_signatures.get(tab) == signature and time.monotonic() < look_again_at.get(tab, float("inf")):
                     continue                          # nothing new on this tab
                 look_again_at.pop(tab, None)
+                if checked_signatures.get(tab) != signature:
+                    recording.shot(tab, f"page: {tab.url[:100]}", now=True)
                 checked_signatures[tab] = signature
                 last_change_at[tab] = time.monotonic()
                 if tab not in cookie_banner_answered:
@@ -310,7 +321,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
 SECONDS_BETWEEN_SETTINGS_LOOKS = 30
 MOST_MINUTES_PER_JOB_BY_ITSELF = 15
 SECONDS_BEFORE_LOOKING_AGAIN = 5
-MOST_TRIES_PER_QUESTION = 3              # a page that redraws a field (e.g. after the CV is attached) gets it again         # a page without a form: its Apply button may still be drawing
+MOST_TRIES_PER_QUESTION = 3              # a page that redraws a field (e.g. after the CV is attached) gets it again
 MINUTES_TO_FIND_A_FORM_BY_ITSELF = 3
 MINUTES_TO_FIND_A_FORM_WITH_YOU = 10     # "Send by itself" off: time for you to sign in or open the form
 SECONDS_QUIET_BEFORE_SENDING = 4         # the form hasn't changed for this long (answers in, next step loaded)
@@ -340,6 +351,8 @@ def send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_
         if button_text:
             send_clicks[tab.url] = clicks_here + 1
             print(f"  Clicked “{button_text}” by myself.")
+            tab.wait_for_timeout(800)
+            recording.shot(tab, f"clicked {button_text}", now=True)
             show_message(tab, f"{title}: clicked “{button_text}” by myself.")
             last_change_at[tab] = time.monotonic()
             checked_signatures.pop(tab, None)        # look at the page again: a next step, errors, or thank you
@@ -591,9 +604,12 @@ def main():
                     answers.get()
                 try:
                     cv_path = server.download_cv(application["id"], cv_folder)
+                    recording.turned_on = application.get("save_screenshots", True)
+                    recording.start(application)
                     status, note = open_and_fill(browser_context, application, cv_path, answers, server)
                 except Exception as error:
                     status, note = "failed", f"{type(error).__name__}: {error}"[:400]
+                recording.finish(status, note)
                 server.set_status(application["id"], status, note)
                 print(f"  -> {status}")
         except KeyboardInterrupt:
