@@ -362,13 +362,23 @@ def send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_
 SECONDS_A_HUMAN_CHECK_MAY_TAKE = 12      # "Checking your browser..." pages often let you through by themselves
 
 
+def on_captcha_site(host: str, address: str, mark: str) -> bool:
+    """A CAPTCHA mark is a domain ('careers.vinted.com', subdomains too) or, on a hosting service many companies
+    share, one company there ('jobs.lever.co/sonarsource': only Sonar's forms, not all of Lever)."""
+    if "/" in mark:
+        mark_host, company = mark.split("/", 1)
+        path_parts = [part for part in urlsplit(address).path.split("/") if part]
+        return host == mark_host and bool(path_parts) and path_parts[0].lower() == company
+    return host == mark or host.endswith("." + mark)
+
+
 def captcha_to_skip(application_tabs: list, application: dict, human_check_seen_at: dict) -> tuple[str, str] | None:
     """(the tab's address, what kind of CAPTCHA) when a tab is on a site known to ask for one, or shows one now."""
     for tab in application_tabs:
         address = tab.url or ""
         host = urlsplit(address).hostname or ""
         host = host[4:] if host.startswith("www.") else host
-        if any(host == domain or host.endswith("." + domain) for domain in application.get("captcha_domains", [])):
+        if any(on_captcha_site(host, address, mark) for mark in application.get("captcha_domains", [])):
             return address, "known CAPTCHA site"
         captcha_kind = form_filling.captcha_on_page(tab)
         if captcha_kind == "human check page":
