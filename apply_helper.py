@@ -574,6 +574,9 @@ def main():
         sys.exit(updating.UPDATED_EXIT_CODE)       # start-helper.ps1 starts the new version
     answers_file.sync_answers_file(server.session, server.server_address)
     print(f"Your answers for forms: “{answers_file.answers_file_path()}” (change it any time).")
+    remade = recording.make_missing_videos()
+    if remade:
+        print(f"Making the {remade} missing video(s) in recordings (ffmpeg).")
     cv_folder = Path(tempfile.mkdtemp(prefix="job-finder-cvs-"))
     answers: queue.Queue = queue.Queue()
     print(f"Apply helper started. Checking {arguments.server} for queued applications every "

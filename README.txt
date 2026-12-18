@@ -48,4 +48,5 @@ GOING SLOWLY AND RECORDING (Settings -> Applying on the site):
   (what happened at each one) and frames.txt (the timings). About 20 KB a screenshot, 0.5-1.5 MB per application.
   With ffmpeg installed (winget install Gyan.FFmpeg) it makes video.mp4 there by itself (about 0.2-0.6 MB).
   By hand, inside the folder:
-    ffmpeg -f concat -i frames.txt -vf "fps=10,format=yuv420p" -c:v libx264 -crf 32 video.mp4
+    ffmpeg -f concat -i frames.txt -vf "scale=trunc(iw/2)*2:trunc(ih/2)*2,fps=10,format=yuv420p" -c:v libx264 -crf 32 video.mp4
+  (the helper itself also fits every frame to one even size; it remakes missing or failed videos when it starts)

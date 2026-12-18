@@ -10,11 +10,15 @@ click, and every SECONDS_BETWEEN_WAITING_SHOTS while it waits (e.g. for the AI).
 
 When ffmpeg is installed (winget install Gyan.FFmpeg), the helper makes video.mp4 there by itself, in the
 background, at the end of each application. By hand, inside the folder:
-    ffmpeg -f concat -i frames.txt -vf "fps=10,format=yuv420p" -c:v libx264 -crf 32 video.mp4
+    ffmpeg -f concat -i frames.txt -vf "scale=W:H:force_original_aspect_ratio=decrease,pad=W:H:(ow-iw)/2:(oh-ih)/2,fps=10,format=yuv420p" -c:v libx264 -crf 32 video.mp4
+with W and H the first screenshot's width and height made even (video needs even sizes: a 1358-pixel
+window gives 679-pixel screenshots).
 Settings -> Applying -> "Save screenshots of each application" turns it off.
 """
 import base64
 import re
+import struct
+import threading
 import shutil
 import subprocess
 import sys
@@ -117,18 +121,61 @@ def finish(status: str, note: str) -> None:
     _folder = None
 
 
-VIDEO_COMMAND = ["-loglevel", "error", "-y", "-f", "concat", "-i", "frames.txt",
-                 "-vf", "fps=10,format=yuv420p", "-c:v", "libx264", "-crf", "32", "video.mp4"]
+def picture_size(path: Path) -> tuple[int, int] | None:
+    """(width, height) of a JPEG, read from its header."""
+    data = path.read_bytes()
+    position = 2
+    while position + 9 < len(data):
+        marker, length = data[position + 1], struct.unpack(">H", data[position + 2:position + 4])[0]
+        if marker in (0xC0, 0xC1, 0xC2):
+            height, width = struct.unpack(">HH", data[position + 5:position + 9])
+            return width, height
+        position += 2 + length
+    return None
+
+
+def video_command(folder: Path) -> list[str]:
+    """ffmpeg's arguments. Every frame is fitted onto one picture the size of the first screenshot, made even:
+    H.264 refuses odd sizes, and screenshots change size when the window is resized."""
+    width, height = picture_size(folder / "0001.jpg") or (640, 450)
+    width, height = width // 2 * 2, height // 2 * 2
+    fit = (f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+           f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:color=white,fps=10,format=yuv420p")
+    return ["-loglevel", "error", "-y", "-f", "concat", "-i", "frames.txt", "-vf", fit,
+            "-c:v", "libx264", "-crf", "32", "video.mp4"]
 
 
 def make_video(folder: Path) -> None:
-    """video.mp4 from the screenshots, made in the background (the next job doesn't wait for it)."""
+    """video.mp4 from the screenshots, made in the background (the next job doesn't wait for it). If ffmpeg
+    fails, the empty video is removed and its message kept in video-error.txt."""
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         return
-    try:
-        subprocess.Popen([ffmpeg, *VIDEO_COMMAND], cwd=folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0)
-        print("  Making video.mp4 there (ffmpeg).")
-    except OSError as error:
-        print(f"  (couldn't start ffmpeg: {error})")
+
+    def run():
+        try:
+            finished = subprocess.run([ffmpeg, *video_command(folder)], cwd=folder, capture_output=True, text=True,
+                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0)
+        except OSError as error:
+            (folder / "video-error.txt").write_text(str(error), encoding="utf-8")
+            return
+        video = folder / "video.mp4"
+        if finished.returncode != 0 or not video.exists() or video.stat().st_size == 0:
+            video.unlink(missing_ok=True)
+            (folder / "video-error.txt").write_text(finished.stderr[-3000:], encoding="utf-8")
+            print(f"  (the video of {folder.name} failed: see video-error.txt there)")
+
+    threading.Thread(target=run, daemon=False).start()
+    print("  Making video.mp4 there (ffmpeg).")
+
+
+def make_missing_videos() -> int:
+    """At start: a video for every recording that has none (e.g. the helper stopped, or ffmpeg failed before)."""
+    if not shutil.which("ffmpeg") or not RECORDINGS_FOLDER.exists():
+        return 0
+    missing = [folder for folder in RECORDINGS_FOLDER.iterdir() if (folder / "frames.txt").exists()
+               and (not (folder / "video.mp4").exists() or (folder / "video.mp4").stat().st_size == 0)]
+    for folder in missing:
+        (folder / "video-error.txt").unlink(missing_ok=True)
+        make_video(folder)
+    return len(missing)
