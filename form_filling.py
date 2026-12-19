@@ -606,7 +606,8 @@ CURRENT_VALUES_SCRIPT = """
     const role = element.getAttribute("role");
     if (element.getAttribute("data-job-finder-custom") === "select") {
       const box = widgetBox(element);
-      const shown = (box.innerText || "").replace(/\\s+/g, " ").trim();
+      // A list you type into (Ashby's Location) holds its answer as the box's value, not as text around it
+      const shown = (box.innerText || "").replace(/\\s+/g, " ").trim() || (element.tagName === "INPUT" ? (element.value || "").trim() : "");
       values[id] = /^(select|choose|please|bitte|--)/i.test(shown) ? "" : shown;
     } else if (element.hasAttribute("data-job-finder-toggle")) {
       if (element.getAttribute("aria-pressed") === "true") values[id] = (element.innerText || "").trim();
@@ -652,6 +653,9 @@ OPEN_CHOICES_SCRIPT = """
     if (!box.width || !box.height || !text || seen.has(text) || option.getAttribute("aria-disabled") === "true") return;
     if (/^(no options|no results|loading|searching|keine|nothing found)/i.test(text)) return;
     if (option.matches("button[aria-pressed], [data-job-finder-toggle]")) return;   // Yes / No buttons of other questions
+    const tickInput = "input[type=radio], input[type=checkbox]";             // radio and tick-box choices of other questions
+    if (option.querySelector(tickInput) || (option.parentElement && option.parentElement.querySelector(tickInput))) return;
+    if (option.tagName === "LABEL" && option.htmlFor && document.getElementById(option.htmlFor) && document.getElementById(option.htmlFor).matches(tickInput)) return;
     seen.add(text);
     choices.push(text);
   });
@@ -750,8 +754,10 @@ def best_choice(choices: list[str], value: str) -> str:
     """The choice that is the answer: the same text, then one starting with it, then one containing it."""
     wanted = " ".join(value.lower().split())
     lowered = {choice: " ".join(choice.lower().split()) for choice in choices}
-    for test in (lambda text: text == wanted, lambda text: text.startswith(wanted), lambda text: wanted in text,
-                 lambda text: text in wanted and len(text) > 2):
+    def holds(longer: str, shorter: str) -> bool:      # whole words: "man" isn't in "woman", "male" isn't in "female"
+        return bool(re.search(rf"(?<!\w){re.escape(shorter)}(?!\w)", longer))
+    for test in (lambda text: text == wanted, lambda text: holds(text, wanted) and text.startswith(wanted),
+                 lambda text: holds(text, wanted), lambda text: len(text) > 2 and holds(wanted, text)):
         found = [choice for choice in choices if test(lowered[choice])]
         if found:
             return min(found, key=len)
@@ -774,6 +780,17 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
             frame.wait_for_timeout(1200)
             choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
             choice = best_choice(choices, value) or (choices[0] if len(choices) == 1 else "")
+            if not choice and "," in value:
+                # Place searches ("Cairo, Egypt" finds nothing, "Cairo" does): type the first part and take the
+                # suggestion that also names the rest ("Cairo, Cairo Governorate, Egypt"), else the first one.
+                first_part, rest = value.split(",", 1)
+                typing_box.press("Control+a")
+                typing_box.press_sequentially(first_part.strip()[:40], delay=40)
+                frame.wait_for_timeout(1500)
+                choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
+                naming_it = [option for option in choices if first_part.strip().lower() in option.lower()]
+                choice = next((option for option in naming_it if rest.strip().lower() in option.lower()), "") or \
+                    (naming_it[0] if naming_it else "")
             if not choice:
                 # The answer isn't in the list (e.g. "I prefer not to answer" learned from a text field): take the
                 # typing out, read the whole list and take the nearest choice instead of typing it again and again.

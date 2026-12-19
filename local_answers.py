@@ -17,6 +17,7 @@ import json
 import re
 from pathlib import Path
 
+import answer_sense
 import form_filling
 
 MAP_FILE = Path(__file__).resolve().parent / "answers-map.json"
@@ -53,7 +54,7 @@ def answer_for_field(field: dict, answer: str) -> str:
     if field["type"] == "checkbox":
         return answer if re.fullmatch(r"(?i)yes|no|ja|nein|true|false", answer) else ""
     if field.get("options"):
-        return form_filling.best_choice(field["options"], answer)
+        return form_filling.best_choice(field["options"], answer) or answer_sense.gender_choice(field["options"], answer)
     if field["type"] == "number":
         number = re.search(r"\d+(\.\d+)?", answer)
         return number.group(0) if number else ""
@@ -104,7 +105,7 @@ def topic_of(question: str) -> str | None:
 def choice_from_topic_answer(choices: list[str], answer: str) -> str:
     """An answer given to another question on the same topic, as one of these choices, or '' if it can't be:
     the same choice, a yes / no meaning ("I do not have a permit" -> "No"), or a choice sharing its words."""
-    found = form_filling.best_choice(choices, answer)
+    found = form_filling.best_choice(choices, answer) or answer_sense.gender_choice(choices, answer)
     if found:
         return found
     meaning = "yes" if YES_WORDS.search(answer) else "no" if NO_WORDS.search(answer) else ""
@@ -126,7 +127,10 @@ class LocalAnswersMap:
         except (OSError, ValueError):
             self.entries = []
         # Emails come from the profile: an old one learned here (the login email) must never go into a form.
-        self.entries = [entry for entry in self.entries if not EMAIL_ADDRESS.fullmatch((entry.get("answer") or "").strip())]
+        # Junk an AI once wrote ("Not specified in CV", "Location: No") is dropped too.
+        self.entries = [entry for entry in self.entries if not EMAIL_ADDRESS.fullmatch((entry.get("answer") or "").strip())
+                        and not (entry.get("source") != "you" and
+                                 answer_sense.is_junk_answer(entry.get("question") or entry.get("keywords", ""), entry.get("answer")))]
 
     def save(self) -> None:
         try:
@@ -139,6 +143,8 @@ class LocalAnswersMap:
         key = question_key(question)
         answer = (answer or "").strip()
         if not key or not answer or EMAIL_ADDRESS.fullmatch(answer):
+            return False
+        if source != "you" and answer_sense.is_junk_answer(question, answer):
             return False
         for entry in self.entries:
             if question_key(entry["question"]) == key:

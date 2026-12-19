@@ -26,6 +26,7 @@ import requests
 from playwright.sync_api import sync_playwright
 
 import form_filling
+import answer_sense
 import answers_file
 import job_report
 import local_answers
@@ -432,6 +433,24 @@ def seconds_since(moment: float) -> str:
     return f"+{time.monotonic() - moment:.1f} s"
 
 
+def where_you_live_answer(field: dict, profile: dict) -> str:
+    """For "City", "Country", "Location" / "Where are you based?": from the profile (with what the site read in the
+    CV: a known city, the phone's country code), fitted to the choices if it has some. '' when it's not such a question."""
+    label = field["label"]
+    city, country = (profile.get("city") or "").strip(), (profile.get("country") or "").strip()
+    if answer_sense.CITY_QUESTION.search(label):
+        value = city
+    elif answer_sense.COUNTRY_QUESTION.search(label):
+        value = country
+    elif answer_sense.LOCATION_QUESTION.search(label):
+        value = ", ".join(part for part in (city, country) if part)
+    else:
+        return ""
+    if field.get("options"):
+        return form_filling.best_choice(field["options"], value) or (country and form_filling.best_choice(field["options"], country)) or ""
+    return value
+
+
 def contact_detail_of(field: dict) -> str | None:
     """"email", "phone", "full_name", "first_name" or "last_name" when the question asks for one, else None."""
     if field.get("options"):
@@ -473,6 +492,10 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
             known_answers.pop(field["label"])            # not one of its choices: the site picks from them
         if known_answers.get(field["label"]):
             from_this_pc[field["id"]] = (known_answers[field["label"]], "tried before: the page redrew it")
+            continue
+        where = where_you_live_answer(field, application.get("profile") or {})
+        if where:
+            from_this_pc[field["id"]] = (where, "your profile and CV (where you live)")
             continue
         contact = contact_detail_of(field)
         if contact:
