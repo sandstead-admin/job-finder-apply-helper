@@ -11,6 +11,7 @@ Rules, on purpose:
 """
 import json
 import re
+import time
 
 import recording
 
@@ -111,6 +112,19 @@ DESCRIBE_FIELDS_SCRIPT = """
 """
 
 
+# On the server the browser has no window, and it may freeze the timers of a tab that isn't in front, so a pause
+# made inside the page (wait_for_timeout) can last forever there. use_plain_sleep (set by --on-server) pauses
+# in Python instead. On a PC, pausing inside Playwright lets the blue bar's buttons reach the helper meanwhile.
+use_plain_sleep = False
+
+
+def pause(page_or_frame, milliseconds: float) -> None:
+    if use_plain_sleep:
+        time.sleep(milliseconds / 1000)
+    else:
+        page_or_frame.wait_for_timeout(milliseconds)
+
+
 def _has_word(text: str, word: str) -> bool:
     """True if the word appears on its own (so "tel" isn't found in "hotel")."""
     return re.search(r"(?<![a-z])" + re.escape(word) + r"(?![a-z])", text) is not None
@@ -140,7 +154,7 @@ def show_field(element) -> None:
         return
     try:
         element.evaluate("element => element.scrollIntoView({ block: 'center', behavior: 'smooth' })")
-        element.page.wait_for_timeout(300)
+        pause(element.page, 300)
     except Exception:
         pass
 
@@ -150,7 +164,7 @@ def pause_after_field(page, note: str = "") -> None:
     recording.shot(page, note)
     if seconds_between_fields > 0:
         try:
-            page.wait_for_timeout(seconds_between_fields * 1000)
+            pause(page, seconds_between_fields * 1000)
         except Exception:
             pass
 
@@ -161,7 +175,7 @@ def type_phone_number(element, phone: str) -> None:
     If the box then doesn't hold the number's digits, it's filled directly."""
     element.fill("")
     element.press_sequentially(phone, delay=40)
-    element.page.wait_for_timeout(300)
+    pause(element.page, 300)
     digits_wanted = re.sub(r"\D", "", phone)[-6:]
     if digits_wanted not in re.sub(r"\D", "", element.input_value() or ""):
         element.fill(phone)
@@ -710,11 +724,11 @@ def choices_of_custom_drop_down(frame, field_id: str) -> list[str]:
     try:
         widget.scroll_into_view_if_needed(timeout=3000)
         widget.click(timeout=3000, no_wait_after=True)
-        frame.wait_for_timeout(500)
+        pause(frame, 500)
         choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
         if not choices:                              # slow lists, or lists that open with the arrow key
             frame.page.keyboard.press("ArrowDown")
-            frame.wait_for_timeout(1000)
+            pause(frame, 1000)
             choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
     except Exception:
         choices = []
@@ -722,7 +736,7 @@ def choices_of_custom_drop_down(frame, field_id: str) -> list[str]:
         remember_choices(widget, choices)
     try:
         frame.page.keyboard.press("Escape")
-        frame.wait_for_timeout(150)
+        pause(frame, 150)
     except Exception:
         pass
     return choices
@@ -770,14 +784,14 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
     try:
         widget.scroll_into_view_if_needed(timeout=3000)
         widget.click(timeout=3000, no_wait_after=True)
-        frame.wait_for_timeout(400)
+        pause(frame, 400)
         choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
         choice = best_choice(choices, value)
         typing_box = widget if widget.evaluate("element => element.tagName === 'INPUT'") else \
             widget.locator("input:not([type=hidden])").first if widget.locator("input:not([type=hidden])").count() else None
         if not choice and typing_box is not None:
             typing_box.press_sequentially(value[:40], delay=40)     # search-as-you-type lists load their choices now
-            frame.wait_for_timeout(1200)
+            pause(frame, 1200)
             choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
             choice = best_choice(choices, value) or (choices[0] if len(choices) == 1 else "")
             if not choice and "," in value:
@@ -786,7 +800,7 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
                 first_part, rest = value.split(",", 1)
                 typing_box.press("Control+a")
                 typing_box.press_sequentially(first_part.strip()[:40], delay=40)
-                frame.wait_for_timeout(1500)
+                pause(frame, 1500)
                 choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
                 naming_it = [option for option in choices if first_part.strip().lower() in option.lower()]
                 choice = next((option for option in naming_it if rest.strip().lower() in option.lower()), "") or \
@@ -796,11 +810,11 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
                 # typing out, read the whole list and take the nearest choice instead of typing it again and again.
                 typing_box.press("Control+a")
                 typing_box.press("Backspace")
-                frame.wait_for_timeout(300)
+                pause(frame, 300)
                 choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
                 if not choices:
                     frame.page.keyboard.press("ArrowDown")
-                    frame.wait_for_timeout(800)
+                    pause(frame, 800)
                     choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
                 choice = nearest_choice(choices, value)
                 if choices:
@@ -817,13 +831,13 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
             "[role=option], [class*='__option'], [class*='-option'], .select2-results__option, li.active-result, "
             "[data-automation-id=promptOption], .MuiMenuItem-root, .MuiAutocomplete-option"
         ).filter(has_text=choice).locator("visible=true").first.click(timeout=3000, no_wait_after=True)
-        frame.wait_for_timeout(300)
+        pause(frame, 300)
         if not frame.evaluate(CURRENT_VALUES_SCRIPT).get(field_id) and typing_box is not None:
             typing_box.click(timeout=3000, no_wait_after=True)
             typing_box.press_sequentially(choice[:40], delay=30)
-            frame.wait_for_timeout(500)
+            pause(frame, 500)
             typing_box.press("Enter")
-            frame.wait_for_timeout(300)
+            pause(frame, 300)
         if not frame.evaluate(CURRENT_VALUES_SCRIPT).get(field_id):
             print(f"  (couldn't choose “{choice}” in a drop-down: it stays empty)")
             frame.page.keyboard.press("Escape")

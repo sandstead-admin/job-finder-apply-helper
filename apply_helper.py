@@ -266,7 +266,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                     if cookie_choice:
                         cookie_banner_answered.add(tab)
                         print(f"  Cookie banner: “{cookie_choice}”.")
-                        tab.wait_for_timeout(500)
+                        form_filling.pause(tab, 500)
                 # The form, or a later step of it (no name or email there, only more questions)
                 if form_filling.page_has_a_form(tab) or (tab in tabs_with_a_form and form_filling.has_questions(tab)):
                     tabs_with_a_form.add(tab)
@@ -344,7 +344,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 continue
         try:
             # Waiting inside Playwright (not time.sleep) lets the bar's buttons reach this program.
-            first_tab.wait_for_timeout(SECONDS_BETWEEN_PAGE_CHECKS * 1000)
+            form_filling.pause(first_tab, SECONDS_BETWEEN_PAGE_CHECKS * 1000)
         except Exception:
             return "closed", "The browser was closed before an answer."
     answer = answers.get()
@@ -400,7 +400,7 @@ def send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_
         if button_text:
             send_clicks[tab.url] = clicks_here + 1
             print(f"  Clicked “{button_text}” by myself.")
-            tab.wait_for_timeout(800)
+            form_filling.pause(tab, 800)
             recording.shot(tab, f"clicked {button_text}", now=True)
             show_message(tab, f"{title}: clicked “{button_text}” by myself.")
             last_change_at[tab] = time.monotonic()
@@ -688,6 +688,7 @@ def main():
     arguments = parser.parse_args()
     global ON_SERVER
     ON_SERVER = arguments.on_server
+    form_filling.use_plain_sleep = ON_SERVER
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")     # so “quotes” show right in PowerShell
     job_report.keep_what_is_printed()          # for the Failed forms page
 
