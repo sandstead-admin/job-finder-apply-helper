@@ -33,6 +33,7 @@ import answers_file
 import job_report
 import local_answers
 import recording
+import server_screen
 from local_answers import answers_map
 import updating
 
@@ -219,9 +220,11 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     problems_shown = set()
     look_again_at = {}                               # tab without a form -> when to look at it again
     cookie_banner_answered = set()
+    person_had_control = False
     while answers.empty():
         made_progress()
-        if server and time.monotonic() - settings_read_at > SECONDS_BETWEEN_SETTINGS_LOOKS:
+        if server and time.monotonic() - settings_read_at > (SECONDS_BETWEEN_SETTINGS_LOOKS_ON_SERVER if ON_SERVER
+                                                             else SECONDS_BETWEEN_SETTINGS_LOOKS):
             # The person may turn "Send applications by itself" on (or off) while this job is open.
             settings_read_at = time.monotonic()
             try:
@@ -240,6 +243,23 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
         if not application_tabs:
             return "closed", "All the job's tabs were closed before an answer."
         recording.shot_while_waiting(application_tabs[-1])
+        if ON_SERVER and application.get("person_in_control"):
+            # The person took control on the live screen: the helper only watches (and notices a thank-you page)
+            if not person_had_control:
+                person_had_control = True
+                print("  You took control on the live screen: the helper waits.")
+                show_message(application_tabs[-1], f"{title}: you have control. Hand it back on the site when done.")
+            if any(form_filling.application_sent(tab) and not form_filling.page_has_a_form(tab)
+                   for tab in application_tabs if not tab.is_closed()):
+                answers.put(("applied", "The site confirmed the application (sent by you on the live screen)."))
+                continue
+            form_filling.pause(first_tab, SECONDS_BETWEEN_PAGE_CHECKS * 1000)
+            continue
+        if person_had_control:
+            person_had_control = False
+            started_at = time.monotonic()               # its time limits count again from now
+            checked_signatures.clear()                  # look at every tab afresh: the person may have changed things
+            print("  Control handed back: the helper carries on.")
         if (application.get("skip_captcha_sites") or by_itself) and server:      # nobody there to solve it
             captcha = captcha_to_skip(application_tabs, application, human_check_seen_at)
             if captcha:
@@ -367,6 +387,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
 
 
 SECONDS_BETWEEN_SETTINGS_LOOKS = 30
+SECONDS_BETWEEN_SETTINGS_LOOKS_ON_SERVER = 4     # "Take control" on the live screen stops the helper within seconds
 MOST_MINUTES_PER_JOB_BY_ITSELF = 15
 SECONDS_BEFORE_LOOKING_AGAIN = 5
 MOST_TRIES_PER_QUESTION = 3              # a page that redraws a field (e.g. after the CV is attached) gets it again
@@ -704,14 +725,29 @@ def main():
         print(f"Making the {remade} missing video(s) in recordings (ffmpeg).")
     cv_folder = Path(tempfile.mkdtemp(prefix="job-finder-cvs-"))
     answers: queue.Queue = queue.Queue()
+    server_browser = asked_for = "headless"     # asked_for: the setting; server_browser: what runs (no screen: headless)
     if ON_SERVER:
         threading.Thread(target=restart_when_stuck, daemon=True).start()
-        print("On the server: a browser nobody sees; every application is sent by itself; watch it on Matching jobs.")
+        server_browser = asked_for = server.current_settings().get("server_browser", "headless")
+        if server_browser == "screen":
+            problem = server_screen.start()
+            if problem:
+                print(f"No live screen: {problem} Using a browser with no window instead.")
+                server_browser = "headless"
+        server.session.headers["X-Helper-Browser"] = server_browser        # the site shows which one runs
+        if server_browser == "screen":
+            print("On the server, with a live screen: watch it and take control on Matching jobs.")
+        else:
+            print("On the server: a browser nobody sees; every application is sent by itself; watch it on Matching jobs.")
     print(f"Apply helper started. Checking {arguments.server} for queued applications every "
           f"{SECONDS_BETWEEN_QUEUE_CHECKS} seconds. Press Ctrl+C to stop.")
 
     with sync_playwright() as playwright:
-        if ON_SERVER:          # Playwright's own Chromium (playwright install chromium), no window
+        if ON_SERVER and server_browser == "screen":     # Playwright's Chromium, in a window on the live screen
+            browser_context = playwright.chromium.launch_persistent_context(
+                str(BROWSER_PROFILE_FOLDER), headless=False, no_viewport=True, accept_downloads=False,
+                args=SERVER_BROWSER_ARGUMENTS + server_screen.browser_window_arguments())
+        elif ON_SERVER:          # Playwright's own Chromium (playwright install chromium), no window
             browser_context = playwright.chromium.launch_persistent_context(
                 str(BROWSER_PROFILE_FOLDER), headless=True, viewport=SERVER_WINDOW, accept_downloads=False,
                 args=SERVER_BROWSER_ARGUMENTS)
@@ -724,6 +760,19 @@ def main():
         try:
             while True:
                 made_progress()
+                if ON_SERVER:
+                    try:
+                        now_set = server.current_settings()
+                    except Exception:
+                        now_set = {}
+                    wanted = now_set.get("server_browser", asked_for)
+                    if wanted != asked_for:
+                        print(f"Settings: the server's browser is now “{now_set['server_browser']}”: starting again.")
+                        browser_context.close()
+                        sys.exit(updating.UPDATED_EXIT_CODE)        # systemd starts it again in the new mode
+                    if now_set.get("person_in_control"):
+                        time.sleep(3)                                 # the person has the screen: no new job
+                        continue
                 application = server.next_application()
                 if not application:
                     time.sleep(SECONDS_BETWEEN_QUEUE_CHECKS)

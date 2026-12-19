@@ -62,3 +62,6 @@ LIVE PREVIEW: every screenshot is also sent to the site, where the Matching jobs
 ON THE SERVER (the owner's queue only, for now): the site's server runs this helper too, with --on-server: a browser
 nobody sees (Playwright's Chromium), always sending by itself and skipping CAPTCHAs. Pause or start it on Matching jobs.
 A helper on a PC and the one on the server can run at the same time: they never take the same job.
+LIVE SCREEN (on the server, Settings -> "The apply helper on the server: a live screen"): the helper starts a virtual
+screen (Xvnc) and opens a real browser window on it (server_screen.py). Matching jobs shows that screen as it is now;
+"Take control" lets you click and type in it while the helper waits, "Hand back" lets it carry on.
