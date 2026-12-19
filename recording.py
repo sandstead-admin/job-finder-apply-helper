@@ -17,7 +17,12 @@ background, at the end of each application. By hand, inside the folder:
 with W and H the first screenshot's width and height made even (video needs even sizes: a 1358-pixel
 window gives 679-pixel screenshots).
 Settings -> Applying -> "Save screenshots of each application" turns it off.
+
+LIVE PREVIEW: each screenshot is also sent to the site (in the background, so the helper never waits for it),
+where the Matching jobs page plays them back: rewind, 1x to 100x, full screen. It is sent even with saving
+turned off. The site keeps only the last minutes (its setting) and shrinks the older ones.
 """
+import queue
 import base64
 import re
 import struct
@@ -36,6 +41,10 @@ LEAST_SECONDS_BETWEEN_SHOTS = 0.4    # two events at once make one frame
 MOST_SHOTS_PER_APPLICATION = 600
 
 turned_on = True                     # from the site's settings, for each job
+live_preview_to = None               # the site (JobFinderServer) that gets every screenshot for its live preview
+_application_id = None
+_pictures_to_send: queue.Queue = queue.Queue(maxsize=50)     # full: the oldest waiting ones are dropped
+_sender_started = False
 _folder: Path | None = None
 _frames: list[tuple[float, str, str]] = []       # (time, file name, note)
 _started_at = 0.0
@@ -47,10 +56,36 @@ def folder_name(application: dict) -> str:
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]+', " ", words).strip()[:110]
 
 
+def _send_pictures_forever() -> None:
+    """Background thread: sends the waiting screenshots to the site, one by one."""
+    while True:
+        server, application_id, picture, note, seconds_in = _pictures_to_send.get()
+        try:
+            server.send_screenshot(application_id, picture, note, seconds_in)
+        except Exception:
+            pass                                  # the preview misses one picture; the application goes on
+
+
+def _send_to_live_preview(picture: bytes, note: str, seconds_in: float) -> None:
+    global _sender_started
+    if live_preview_to is None or _application_id is None:
+        return
+    if not _sender_started:
+        threading.Thread(target=_send_pictures_forever, daemon=True).start()
+        _sender_started = True
+    while _pictures_to_send.full():
+        try:
+            _pictures_to_send.get_nowait()
+        except queue.Empty:
+            break
+    _pictures_to_send.put((live_preview_to, _application_id, picture, note, seconds_in))
+
+
 def start(application: dict) -> None:
-    global _folder, _frames, _started_at, _last_shot_at
+    global _folder, _frames, _started_at, _last_shot_at, _application_id
     _frames, _started_at, _last_shot_at = [], time.monotonic(), 0.0
     _folder = None
+    _application_id = application.get("id")
     if not turned_on:
         return
     _folder = RECORDINGS_FOLDER / folder_name(application)
@@ -81,7 +116,8 @@ def _half_size_jpeg(page) -> bytes:
 def shot(page, note: str = "", now: bool = False) -> None:
     """One screenshot of this tab. Skipped when one was taken a moment ago (unless now=True)."""
     global _last_shot_at
-    if _folder is None or page is None or len(_frames) >= MOST_SHOTS_PER_APPLICATION:
+    live = live_preview_to is not None and _application_id is not None
+    if (_folder is None and not live) or page is None or len(_frames) >= MOST_SHOTS_PER_APPLICATION:
         return
     moment = time.monotonic()
     if not now and moment - _last_shot_at < LEAST_SECONDS_BETWEEN_SHOTS:
@@ -93,9 +129,11 @@ def shot(page, note: str = "", now: bool = False) -> None:
     except Exception:
         return                                   # the page was busy loading: the next one will do
     file_name = f"{len(_frames) + 1:04d}.jpg"
-    (_folder / file_name).write_bytes(picture)
+    if _folder is not None:
+        (_folder / file_name).write_bytes(picture)
     _frames.append((moment - _started_at, file_name, note))
     _last_shot_at = moment
+    _send_to_live_preview(picture, note, moment - _started_at)
 
 
 def shot_while_waiting(page) -> None:
@@ -130,7 +168,8 @@ def move_into_result_folder(folder: Path, status: str, note: str) -> Path:
 def finish(status: str, note: str) -> str:
     """Writes frames.txt and notes.txt, moves the folder into its result folder, and starts the video.
     Returns the folder's place under recordings/ (e.g. 'failed-skipped/2026-12-18 0612 ...'), or ''."""
-    global _folder
+    global _folder, _application_id
+    _application_id = None
     if _folder is None or not _frames:
         if _folder is not None and not any(_folder.iterdir()):
             _folder.rmdir()                          # nothing was shown: no empty folder

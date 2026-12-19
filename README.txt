@@ -55,3 +55,10 @@ RECORDINGS are sorted by how each application ended: recordings\applied, recordi
 recordings\failed-skipped (failed, skipped for another reason, or closed). Old ones are sorted at the next start.
 FAILED FORMS (not CAPTCHAs) are also kept on the site's "Failed forms" page with the questions read, the answers and
 where they came from, whether each went in, what stayed empty, the last page and what the helper printed.
+
+LIVE PREVIEW: every screenshot is also sent to the site, where the Matching jobs page plays them back (rewind, 1x to
+100x, full screen). The site keeps the last minutes you choose there; screenshots older than 2 minutes are shrunk.
+
+ON THE SERVER (the owner's queue only, for now): the site's server runs this helper too, with --on-server: a browser
+nobody sees (Playwright's Chromium), always sending by itself and skipping CAPTCHAs. Pause or start it on Matching jobs.
+A helper on a PC and the one on the server can run at the same time: they never take the same job.

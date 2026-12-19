@@ -38,6 +38,14 @@ HELPER_FOLDER = Path(__file__).resolve().parent
 HELPER_KEY_FILE = HELPER_FOLDER / "helper-key.txt"
 BROWSER_PROFILE_FOLDER = HELPER_FOLDER / "browser-profile"
 SECONDS_BETWEEN_QUEUE_CHECKS = 15
+# --on-server: the helper runs on the job finder's own server, with a browser nobody sees (headless). Nobody is
+# there to press Submit or solve a CAPTCHA, so it always sends by itself and skips CAPTCHAs. Watch it on the
+# site's Matching jobs page (live screenshots).
+ON_SERVER = False
+SERVER_WINDOW = {"width": 1280, "height": 900}
+# Less memory: the server's AI uses most of it
+SERVER_BROWSER_ARGUMENTS = ["--disable-dev-shm-usage", "--disable-gpu", "--renderer-process-limit=2",
+                            "--disable-extensions", "--js-flags=--max-old-space-size=256"]
 
 # The bar shown at the top of every page of the application tab. Its buttons call back into this
 # program (job_finder_answer) through Playwright; a fresh page load puts the bar back.
@@ -129,6 +137,12 @@ class JobFinderServer:
                                      json=report, timeout=30)
         response.raise_for_status()
 
+    def send_screenshot(self, application_id: int, picture: bytes, note: str, seconds_in: float) -> None:
+        """One screenshot for the live preview on the site's Matching jobs page."""
+        self.session.post(f"{self.server_address}/api/helper/applications/{application_id}/screenshots",
+                          params={"note": note[:300], "seconds_in": f"{seconds_in:.1f}"}, data=picture,
+                          headers={"Content-Type": "image/jpeg"}, timeout=30)
+
     def set_status(self, application_id: int, status: str, note: str = "") -> None:
         self.session.put(f"{self.server_address}/api/helper/applications/{application_id}",
                          json={"status": status, "note": note}, timeout=30)
@@ -174,7 +188,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     ai_still_answering = {}                          # tab -> the AI request whose answers are still coming
     scan_number = 0
     human_check_seen_at = {}                         # tab -> when a "checking your browser" page was first seen
-    by_itself = bool(application.get("apply_by_itself") and server)   # Settings: "Send applications by itself"
+    by_itself = bool((application.get("apply_by_itself") or ON_SERVER) and server)   # Settings: "Send applications by itself"
     form_filling.seconds_between_fields = float(application.get("seconds_between_fields") or 0)
     if form_filling.seconds_between_fields:
         print(f"  Going slowly: {form_filling.seconds_between_fields:g} s between fields (Settings -> Applying).")
@@ -196,8 +210,8 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 if slowness != form_filling.seconds_between_fields:
                     form_filling.seconds_between_fields = slowness
                     print(f"  Seconds between fields: {slowness:g} now.")
-                if bool(application.get("apply_by_itself")) != by_itself:
-                    by_itself = bool(application.get("apply_by_itself"))
+                if bool(application.get("apply_by_itself") or ON_SERVER) != by_itself:
+                    by_itself = bool(application.get("apply_by_itself") or ON_SERVER)
                     started_at = time.monotonic()      # its time limits count from now
                     print(f"  Send applications by itself: {'on' if by_itself else 'off'} now.")
             except Exception:
@@ -649,7 +663,11 @@ def main():
     parser = argparse.ArgumentParser(description="Open your queued job applications in a browser you can see.")
     parser.add_argument("--server", default="https://sandstead.tech:3001", help="the job finder site's address")
     parser.add_argument("--browser", default="msedge", choices=["msedge", "chrome"], help="which installed browser to use")
+    parser.add_argument("--on-server", action="store_true",
+                        help="on the job finder's server: a browser nobody sees, always sending by itself")
     arguments = parser.parse_args()
+    global ON_SERVER
+    ON_SERVER = arguments.on_server
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")     # so “quotes” show right in PowerShell
     job_report.keep_what_is_printed()          # for the Failed forms page
 
@@ -664,13 +682,20 @@ def main():
         print(f"Making the {remade} missing video(s) in recordings (ffmpeg).")
     cv_folder = Path(tempfile.mkdtemp(prefix="job-finder-cvs-"))
     answers: queue.Queue = queue.Queue()
+    if ON_SERVER:
+        print("On the server: a browser nobody sees; every application is sent by itself; watch it on Matching jobs.")
     print(f"Apply helper started. Checking {arguments.server} for queued applications every "
           f"{SECONDS_BETWEEN_QUEUE_CHECKS} seconds. Press Ctrl+C to stop.")
 
     with sync_playwright() as playwright:
-        browser_context = playwright.chromium.launch_persistent_context(
-            str(BROWSER_PROFILE_FOLDER), channel=arguments.browser, headless=False, no_viewport=True,
-            accept_downloads=False)
+        if ON_SERVER:          # Playwright's own Chromium (playwright install chromium), no window
+            browser_context = playwright.chromium.launch_persistent_context(
+                str(BROWSER_PROFILE_FOLDER), headless=True, viewport=SERVER_WINDOW, accept_downloads=False,
+                args=SERVER_BROWSER_ARGUMENTS)
+        else:
+            browser_context = playwright.chromium.launch_persistent_context(
+                str(BROWSER_PROFILE_FOLDER), channel=arguments.browser, headless=False, no_viewport=True,
+                accept_downloads=False)
         browser_context.expose_binding("job_finder_answer", lambda source, answer: answers.put((answer, "")))
         browser_context.add_init_script(STATUS_BAR_SCRIPT)
         try:
@@ -694,6 +719,7 @@ def main():
                     cv_path = server.download_cv(application["id"], cv_folder)
                     job_report.start()
                     recording.turned_on = application.get("save_screenshots", True)
+                    recording.live_preview_to = server if application.get("live_preview", True) else None
                     recording.start(application)
                     status, note = open_and_fill(browser_context, application, cv_path, answers, server)
                 except Exception as error:
