@@ -411,6 +411,7 @@ def close_job_tabs(browser_context, first_tab) -> None:
                 pass
 
 
+MOST_FAILED_LOOKS_FOR_AI_ANSWERS = 20  # 20 looks, 3 s apart: a minute of the site not answering before giving up
 SECONDS_BETWEEN_AI_LOOKS = 3            # the site has each answer as soon as the AI writes its line
 
 
@@ -424,6 +425,18 @@ def describe_field(field: dict) -> str:
 
 def seconds_since(moment: float) -> str:
     return f"+{time.monotonic() - moment:.1f} s"
+
+
+def contact_detail_of(field: dict) -> str | None:
+    """"email", "phone", "full_name", "first_name" or "last_name" when the question asks for one, else None."""
+    if field.get("options"):
+        return None
+    if field.get("type") == "email":
+        return "email"
+    if field.get("type") == "tel":
+        return "phone"
+    kind = form_filling.profile_field_for(field["label"].lower())
+    return kind if kind in ("email", "phone", "full_name", "first_name", "last_name") else None
 
 
 def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, asked_the_ai: dict,
@@ -455,6 +468,13 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
             known_answers.pop(field["label"])            # not one of its choices: the site picks from them
         if known_answers.get(field["label"]):
             from_this_pc[field["id"]] = (known_answers[field["label"]], "tried before: the page redrew it")
+            continue
+        contact = contact_detail_of(field)
+        if contact:
+            # Name, email and phone come from the profile only: a saved answer may hold an old email.
+            value = form_filling.value_for(contact, application.get("profile") or {})
+            if value:
+                from_this_pc[field["id"]] = (value, "your profile")
             continue
         found = answers_map.best_answer(field)
         if found:
@@ -536,7 +556,13 @@ def put_in_new_ai_answers(tab, server, title: str, ai_still_answering: dict, ai_
     waiting["next_look"] = time.monotonic() + SECONDS_BETWEEN_AI_LOOKS
     try:
         so_far = server.ai_answers_so_far(waiting["request_id"])
+        waiting["failed_looks"] = 0
     except Exception as error:
+        # The site can be away for a few seconds (restarting after an update): keep looking for a minute.
+        waiting["failed_looks"] = waiting.get("failed_looks", 0) + 1
+        if waiting["failed_looks"] < MOST_FAILED_LOOKS_FOR_AI_ANSWERS:
+            print(f"  (the site didn't answer: {type(error).__name__}; looking again)")
+            return
         del ai_still_answering[tab]
         print(f"  The AI's answers didn't arrive ({type(error).__name__}).")
         show_message(tab, f"{title}: the AI's answers didn't arrive ({type(error).__name__}). Fill the rest yourself.")

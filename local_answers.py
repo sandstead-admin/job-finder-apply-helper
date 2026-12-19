@@ -60,6 +60,9 @@ def answer_for_field(field: dict, answer: str) -> str:
     return answer
 
 
+EMAIL_ADDRESS = re.compile(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", re.I)
+
+
 class LocalAnswersMap:
     def __init__(self, path: Path = MAP_FILE):
         self.path = path
@@ -68,6 +71,8 @@ class LocalAnswersMap:
             self.entries = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             self.entries = []
+        # Emails come from the profile: an old one learned here (the login email) must never go into a form.
+        self.entries = [entry for entry in self.entries if not EMAIL_ADDRESS.fullmatch((entry.get("answer") or "").strip())]
 
     def save(self) -> None:
         try:
@@ -79,7 +84,7 @@ class LocalAnswersMap:
         """Adds or changes one entry. Returns True when the map changed."""
         key = question_key(question)
         answer = (answer or "").strip()
-        if not key or not answer:
+        if not key or not answer or EMAIL_ADDRESS.fullmatch(answer):
             return False
         for entry in self.entries:
             if question_key(entry["question"]) == key:

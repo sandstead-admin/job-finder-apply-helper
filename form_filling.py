@@ -421,6 +421,19 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
                   type: "radio", options: radios.map((radio) => clean(radio.innerText || radio.getAttribute("aria-label"))),
                   required: group.getAttribute("aria-required") === "true" });
   });
+  // ---- A row of toggle buttons answers one question (Ashby's "Yes" / "No": <button aria-pressed>)
+  const toggleRows = new Set([...document.querySelectorAll("button[aria-pressed]")].map((button) => button.parentElement));
+  toggleRows.forEach((row) => {
+    const buttons = [...row.children].filter((child) => child.matches("button[aria-pressed]") && visible(child));
+    if (buttons.length < 2 || buttons.some((button) => button.getAttribute("aria-pressed") === "true")) return;
+    if (isOutsideTheApplication(row)) return;
+    const id = `${idPrefix}-${number++}`;
+    buttons.forEach((button) => { button.setAttribute("data-job-finder-ai", id); button.setAttribute("data-job-finder-toggle", "1"); });
+    const heading = row.parentElement && row.parentElement.querySelector("label, legend");
+    const label = clean(heading ? heading.innerText : "") || questionAround(row, "");
+    fields.push({ id, label, type: "radio", options: buttons.map((button) => clean(button.innerText)),
+                  required: !!heading && (/required/i.test(heading.className) || /\\*\\s*$/.test(heading.innerText)) });
+  });
   document.querySelectorAll("[role=checkbox]:not(input), [role=switch]:not(input)").forEach((box) => {
     if (!visible(box) || box.getAttribute("aria-checked") === "true" || isOutsideTheApplication(box)) return;
     const id = `${idPrefix}-${number++}`;
@@ -521,6 +534,13 @@ APPLY_AI_ANSWER_SCRIPT = """
   const first = elements[0];
   if (first.getAttribute("data-job-finder-custom") === "select") return "custom";     // opened and clicked by Python
   const role = first.getAttribute("role");
+  if (first.hasAttribute("data-job-finder-toggle")) {
+    if (elements.some((element) => element.getAttribute("aria-pressed") === "true")) return false;   // already answered
+    const wanted = clean(value);
+    const button = elements.find((element) => clean(element.innerText) === wanted) || elements.find((element) => clean(element.innerText).startsWith(wanted));
+    if (!button) return false;
+    button.click(); mark(button); return true;
+  }
   if (role === "radio") {
     const wanted = clean(value);
     const textOf = (element) => clean(element.innerText || element.getAttribute("aria-label"));
@@ -582,6 +602,8 @@ CURRENT_VALUES_SCRIPT = """
       const box = widgetBox(element);
       const shown = (box.innerText || "").replace(/\\s+/g, " ").trim();
       values[id] = /^(select|choose|please|bitte|--)/i.test(shown) ? "" : shown;
+    } else if (element.hasAttribute("data-job-finder-toggle")) {
+      if (element.getAttribute("aria-pressed") === "true") values[id] = (element.innerText || "").trim();
     } else if (role === "radio") {
       if (element.getAttribute("aria-checked") === "true") values[id] = (element.innerText || "").trim();
     } else if (role === "checkbox" || role === "switch") {
@@ -934,6 +956,12 @@ EMPTY_REQUIRED_SCRIPT = """
 () => {
   const visible = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
   const empty = [];
+  new Set([...document.querySelectorAll("button[aria-pressed]")].map((button) => button.parentElement)).forEach((row) => {
+    const buttons = [...row.children].filter((child) => child.matches("button[aria-pressed]") && visible(child));
+    const heading = row.parentElement && row.parentElement.querySelector("label, legend");
+    if (buttons.length < 2 || !heading || !(/required/i.test(heading.className) || /\\*\\s*$/.test(heading.innerText))) return;
+    if (!buttons.some((button) => button.getAttribute("aria-pressed") === "true")) empty.push(heading.innerText.trim().slice(0, 60));
+  });
   document.querySelectorAll("input[required], textarea[required], select[required], [aria-required=true]").forEach((element) => {
     if (!visible(element) || element.type === "hidden") return;
     if (element.tagName === "INPUT" && (element.getAttribute("role") === "combobox" || element.getAttribute("aria-hidden") === "true")) {
