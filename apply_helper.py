@@ -34,6 +34,7 @@ import job_report
 import local_answers
 import recording
 import server_screen
+import storage_report
 from local_answers import answers_map
 import updating
 
@@ -47,6 +48,22 @@ SECONDS_BETWEEN_QUEUE_CHECKS = 15
 ON_SERVER = False
 SERVER_WINDOW = {"width": 1280, "height": 900}
 SERVER_BROWSER_ARGUMENTS = ["--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions"]
+# No "Restore pages? Chrome didn't shut down correctly" bubble in the window's top corner: the helper is often
+# stopped with its browser open (restarts, updates), which Chrome counts as a crash.
+NO_CRASH_BUBBLE = ["--hide-crash-restore-bubble"]
+
+
+def mark_profile_closed_cleanly() -> None:
+    """Before each start: the browser profile says it was closed normally, so no "restore pages" bubble shows."""
+    import json
+    preferences_file = BROWSER_PROFILE_FOLDER / "Default" / "Preferences"
+    try:
+        preferences = json.loads(preferences_file.read_text(encoding="utf-8"))
+        preferences.setdefault("profile", {})["exit_type"] = "Normal"
+        preferences["profile"]["exited_cleanly"] = True
+        preferences_file.write_text(json.dumps(preferences), encoding="utf-8")
+    except (OSError, ValueError):
+        pass                                        # a new profile has no Preferences yet
 # Some browser calls have no time limit of their own: on the server (nobody to notice) the helper starts again
 # when it has made no progress for this long; the job goes back into the queue once.
 MINUTES_WITHOUT_PROGRESS_BEFORE_RESTART = 5
@@ -141,6 +158,13 @@ class JobFinderServer:
     def current_settings(self) -> dict:
         """Send by itself, skip CAPTCHA sites, the CAPTCHA domains: as they are on the site now."""
         response = self.session.get(f"{self.server_address}/api/helper/settings", timeout=20)
+        response.raise_for_status()
+        return response.json()
+
+    def registration_found(self, address: str, sign: str) -> dict:
+        """The form would make an account there: the site marks it and skips the other queued jobs going there."""
+        response = self.session.post(f"{self.server_address}/api/helper/registration-found",
+                                     json={"url": address, "sign": sign[:60]}, timeout=30)
         response.raise_for_status()
         return response.json()
 
@@ -271,6 +295,17 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 close_job_tabs(browser_context, first_tab)
                 print(f"  {captcha_kind} on {domain}: skipped, with every queued job going there (Settings).")
                 return "skipped", f"Skipped: {domain} asks for a CAPTCHA ({captcha_kind})."
+        if by_itself and server:                     # making an account there is the person's own decision
+            registration = registration_to_skip(application_tabs, application)
+            if registration:
+                address, sign = registration
+                try:
+                    domain = server.registration_found(address, sign)["domain"]
+                except Exception:
+                    domain = urlsplit(address).hostname or address
+                close_job_tabs(browser_context, first_tab)
+                print(f"  {domain} makes you an account to apply ({sign}): skipped, with every queued job going there.")
+                return "skipped", f"Skipped: {domain} needs an account (registration); not done by itself."
         for tab in application_tabs:
             try:
                 signature = form_filling.form_signature(tab)
@@ -459,6 +494,20 @@ def captcha_to_skip(application_tabs: list, application: dict, human_check_seen_
             human_check_seen_at.pop(tab, None)
         if captcha_kind:
             return address, captcha_kind
+    return None
+
+
+def registration_to_skip(application_tabs: list, application: dict) -> tuple[str, str] | None:
+    """(the tab's address, what showed it) when a tab's form would make an account on the site."""
+    for tab in application_tabs:
+        address = tab.url or ""
+        host = urlsplit(address).hostname or ""
+        host = host[4:] if host.startswith("www.") else host
+        if any(on_captcha_site(host, address, mark) for mark in application.get("registration_domains", [])):
+            return address, "known to need an account"
+        sign = form_filling.registration_on_page(tab)
+        if sign:
+            return address, sign
     return None
 
 
@@ -742,11 +791,13 @@ def main():
     print(f"Apply helper started. Checking {arguments.server} for queued applications every "
           f"{SECONDS_BETWEEN_QUEUE_CHECKS} seconds. Press Ctrl+C to stop.")
 
+    mark_profile_closed_cleanly()
+    recording.window_visible = not (ON_SERVER and server_browser == "headless")
     with sync_playwright() as playwright:
         if ON_SERVER and server_browser == "screen":     # Playwright's Chromium, in a window on the live screen
             browser_context = playwright.chromium.launch_persistent_context(
                 str(BROWSER_PROFILE_FOLDER), headless=False, no_viewport=True, accept_downloads=False,
-                args=SERVER_BROWSER_ARGUMENTS + server_screen.browser_window_arguments())
+                args=SERVER_BROWSER_ARGUMENTS + NO_CRASH_BUBBLE + server_screen.browser_window_arguments())
         elif ON_SERVER:          # Playwright's own Chromium (playwright install chromium), no window
             browser_context = playwright.chromium.launch_persistent_context(
                 str(BROWSER_PROFILE_FOLDER), headless=True, viewport=SERVER_WINDOW, accept_downloads=False,
@@ -754,7 +805,7 @@ def main():
         else:
             browser_context = playwright.chromium.launch_persistent_context(
                 str(BROWSER_PROFILE_FOLDER), channel=arguments.browser, headless=False, no_viewport=True,
-                accept_downloads=False)
+                accept_downloads=False, args=NO_CRASH_BUBBLE)
         browser_context.expose_binding("job_finder_answer", lambda source, answer: answers.put((answer, "")))
         browser_context.add_init_script(STATUS_BAR_SCRIPT)
         try:
@@ -773,6 +824,7 @@ def main():
                     if now_set.get("person_in_control"):
                         time.sleep(3)                                 # the person has the screen: no new job
                         continue
+                storage_report.send_if_due(server)          # folder sizes for Settings -> Server & storage
                 application = server.next_application()
                 if not application:
                     time.sleep(SECONDS_BETWEEN_QUEUE_CHECKS)

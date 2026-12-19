@@ -941,6 +941,46 @@ def captcha_on_page(page) -> str:
         return ""
 
 
+# ---------------------------------------------------------------- forms that make an account on the site
+# Some "apply" forms are a sign-up (lemon.io: "By registering, I agree to the Terms of Use"). Sending one makes an
+# account and agrees to that site's terms: the helper doesn't do that by itself. The signs, on visible elements:
+#   - a box or text that says agreeing happens by registering / signing up / creating an account,
+#   - a field for a new password (or one to repeat it),
+#   - the form's own button says Register / Sign up / Create account.
+REGISTRATION_ON_PAGE_SCRIPT = """
+() => {
+  const visible = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+  const textOf = (element) => (element.innerText || element.value || element.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+  const agreeing = /\\bby (registering|signing up|creating (an |your )?account|joining)\\b|\\bregistration (terms|agreement)\\b/i;
+  for (const element of document.querySelectorAll("label, span, p, div")) {
+    if (element.children.length > 3 || !visible(element)) continue;
+    const text = textOf(element);
+    if (text.length < 300 && agreeing.test(text)) return `"${text.slice(0, 80)}"`;
+  }
+  const passwords = [...document.querySelectorAll("input[type=password]")].filter(visible);
+  if (passwords.some((field) => /new-password/i.test(field.autocomplete || "")) || passwords.length >= 2)
+    return "a field for a new password";
+  const buttonWords = /^(register|sign ?up|create (an |my |your )?account|join( now| for free)?)$/i;
+  for (const button of document.querySelectorAll("form button, form input[type=submit]")) {
+    if (visible(button) && buttonWords.test(textOf(button))) return `a "${textOf(button)}" button`;
+  }
+  return "";
+}
+"""
+
+
+def registration_on_page(page) -> str:
+    """What shows that this page's form makes an account on the site, or ''. Every frame is looked at."""
+    for frame in page.frames:
+        try:
+            sign = frame.evaluate(REGISTRATION_ON_PAGE_SCRIPT)
+        except Exception:
+            continue
+        if sign:
+            return sign
+    return ""
+
+
 # ---------------------------------------------------------------- sending the form, and the site's "thank you"
 # The site's own confirmation once an application was sent (the person no longer clicks "I applied").
 APPLICATION_SENT_PATTERN = (

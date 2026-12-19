@@ -3,6 +3,7 @@
 Each application gets a folder in recordings/ (in the helper folder), sorted by how it ended:
     recordings/applied/            the site confirmed it
     recordings/captcha-skipped/    skipped for a CAPTCHA
+    recordings/registration-skipped/  skipped: the form would make an account on the site (sending by itself)
     recordings/failed-skipped/     failed, skipped for another reason, or closed (also on the site's Failed forms page)
     recordings/applied/2026-12-18 0612 Staffbase - Staff Product Designer/
         0001.jpg, 0002.jpg ...   half-size JPEG screenshots (about 25-50 KB each)
@@ -96,16 +97,26 @@ def start(application: dict) -> None:
         _folder = None
 
 
+# True when the browser has a window someone sees (the PC, the server's live screen). There a shrunk capture
+# makes Chrome shrink the page for a moment (the page flickers smaller and back), so the screenshot is taken
+# as the page is, and only headless browsers get the half-size one.
+window_visible = False
+VISIBLE_WINDOW_JPEG_QUALITY = 45
+
+
 def _half_size_jpeg(page) -> bytes:
-    """The visible part of the page at half size. Edge and Chrome can shrink it themselves (DevTools), which
-    keeps the files small; other browsers get a full-size JPEG."""
+    """The visible part of the page: half size from a browser with no window (DevTools shrinks it, which keeps the
+    files small), full size and a little lower quality from a visible one; other browsers get Playwright's."""
     try:
         session = page.context.new_cdp_session(page)
         try:
-            view = page.evaluate("() => ({ x: scrollX, y: scrollY, width: innerWidth, height: innerHeight })")
-            result = session.send("Page.captureScreenshot", {
-                "format": "jpeg", "quality": JPEG_QUALITY,
-                "clip": {"x": view["x"], "y": view["y"], "width": view["width"], "height": view["height"], "scale": SCREENSHOT_SCALE}})
+            if window_visible:
+                result = session.send("Page.captureScreenshot", {"format": "jpeg", "quality": VISIBLE_WINDOW_JPEG_QUALITY})
+            else:
+                view = page.evaluate("() => ({ x: scrollX, y: scrollY, width: innerWidth, height: innerHeight })")
+                result = session.send("Page.captureScreenshot", {
+                    "format": "jpeg", "quality": JPEG_QUALITY,
+                    "clip": {"x": view["x"], "y": view["y"], "width": view["width"], "height": view["height"], "scale": SCREENSHOT_SCALE}})
             return base64.b64decode(result["data"])
         finally:
             session.detach()
@@ -142,13 +153,15 @@ def shot_while_waiting(page) -> None:
         shot(page, "waiting")
 
 
-RESULT_FOLDERS = ("applied", "captcha-skipped", "failed-skipped")
+RESULT_FOLDERS = ("applied", "captcha-skipped", "registration-skipped", "failed-skipped")
 
 
 def result_folder(status: str, note: str) -> str:
     if status == "applied":
         return "applied"
-    return "captcha-skipped" if "CAPTCHA" in note else "failed-skipped"
+    if "CAPTCHA" in note:
+        return "captcha-skipped"
+    return "registration-skipped" if "needs an account" in note else "failed-skipped"
 
 
 def move_into_result_folder(folder: Path, status: str, note: str) -> Path:
