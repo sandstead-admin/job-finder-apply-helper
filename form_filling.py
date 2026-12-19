@@ -709,7 +709,7 @@ def choices_of_custom_drop_down(frame, field_id: str) -> list[str]:
     widget = frame.locator(f'[data-job-finder-ai="{field_id}"]').first
     try:
         widget.scroll_into_view_if_needed(timeout=3000)
-        widget.click(timeout=3000)
+        widget.click(timeout=3000, no_wait_after=True)
         frame.wait_for_timeout(500)
         choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
         if not choices:                              # slow lists, or lists that open with the arrow key
@@ -769,7 +769,7 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
     widget = frame.locator(f'[data-job-finder-ai="{field_id}"]').first
     try:
         widget.scroll_into_view_if_needed(timeout=3000)
-        widget.click(timeout=3000)
+        widget.click(timeout=3000, no_wait_after=True)
         frame.wait_for_timeout(400)
         choices = frame.evaluate(OPEN_CHOICES_SCRIPT)
         choice = best_choice(choices, value)
@@ -816,10 +816,10 @@ def choose_in_custom_drop_down(frame, field_id: str, value: str) -> bool:
         frame.locator(
             "[role=option], [class*='__option'], [class*='-option'], .select2-results__option, li.active-result, "
             "[data-automation-id=promptOption], .MuiMenuItem-root, .MuiAutocomplete-option"
-        ).filter(has_text=choice).locator("visible=true").first.click(timeout=3000)
+        ).filter(has_text=choice).locator("visible=true").first.click(timeout=3000, no_wait_after=True)
         frame.wait_for_timeout(300)
         if not frame.evaluate(CURRENT_VALUES_SCRIPT).get(field_id) and typing_box is not None:
-            typing_box.click(timeout=3000)
+            typing_box.click(timeout=3000, no_wait_after=True)
             typing_box.press_sequentially(choice[:40], delay=30)
             frame.wait_for_timeout(500)
             typing_box.press("Enter")
@@ -1013,7 +1013,7 @@ def click_send_button(page) -> str:
         try:
             button_text = frame.evaluate(SEND_BUTTON_SCRIPT)
             if button_text:
-                frame.locator("[data-job-finder-send]").first.click(timeout=5000)
+                frame.locator("[data-job-finder-send]").first.click(timeout=5000, no_wait_after=True)
                 return button_text
         except Exception:
             continue

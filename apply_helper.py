@@ -15,10 +15,12 @@ helper-key.txt next to this file. The browser keeps its own profile in browser-p
 log in to stay logged in next time.
 """
 import argparse
+import os
 from urllib.parse import urlsplit
 import queue
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -43,9 +45,26 @@ SECONDS_BETWEEN_QUEUE_CHECKS = 15
 # site's Matching jobs page (live screenshots).
 ON_SERVER = False
 SERVER_WINDOW = {"width": 1280, "height": 900}
-# Less memory: the server's AI uses most of it
-SERVER_BROWSER_ARGUMENTS = ["--disable-dev-shm-usage", "--disable-gpu", "--renderer-process-limit=2",
-                            "--disable-extensions", "--js-flags=--max-old-space-size=256"]
+SERVER_BROWSER_ARGUMENTS = ["--disable-dev-shm-usage", "--disable-gpu", "--disable-extensions"]
+# Some browser calls have no time limit of their own: on the server (nobody to notice) the helper starts again
+# when it has made no progress for this long; the job goes back into the queue once.
+MINUTES_WITHOUT_PROGRESS_BEFORE_RESTART = 5
+last_progress_at = time.monotonic()
+
+
+def made_progress() -> None:
+    global last_progress_at
+    last_progress_at = time.monotonic()
+
+
+def restart_when_stuck() -> None:
+    """Background thread (on the server): ends the helper when its loop has been stuck; systemd starts it again."""
+    while True:
+        time.sleep(30)
+        stuck_for = time.monotonic() - last_progress_at
+        if stuck_for > MINUTES_WITHOUT_PROGRESS_BEFORE_RESTART * 60:
+            print(f"  Stuck for {stuck_for / 60:.0f} minutes inside the browser: starting again.", flush=True)
+            os._exit(4)
 
 # The bar shown at the top of every page of the application tab. Its buttons call back into this
 # program (job_finder_answer) through Playwright; a fresh page load puts the bar back.
@@ -201,6 +220,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     look_again_at = {}                               # tab without a form -> when to look at it again
     cookie_banner_answered = set()
     while answers.empty():
+        made_progress()
         if server and time.monotonic() - settings_read_at > SECONDS_BETWEEN_SETTINGS_LOOKS:
             # The person may turn "Send applications by itself" on (or off) while this job is open.
             settings_read_at = time.monotonic()
@@ -279,7 +299,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                     apply_clicks += 1
                     pages_already_clicked_on.add(tab.url)
                     print(f"  Following “{(apply_link.inner_text(timeout=2000) or '').strip()}” on {tab.url}")
-                    apply_link.click(timeout=5000)
+                    apply_link.click(timeout=5000, no_wait_after=True)   # the loop sees the next page itself
                     checked_signatures.pop(tab, None)  # look at this tab again once it has moved on
                 else:
                     show_message(tab, f"{title}: no application form on this page yet. Go to the form (log in if "
@@ -683,6 +703,7 @@ def main():
     cv_folder = Path(tempfile.mkdtemp(prefix="job-finder-cvs-"))
     answers: queue.Queue = queue.Queue()
     if ON_SERVER:
+        threading.Thread(target=restart_when_stuck, daemon=True).start()
         print("On the server: a browser nobody sees; every application is sent by itself; watch it on Matching jobs.")
     print(f"Apply helper started. Checking {arguments.server} for queued applications every "
           f"{SECONDS_BETWEEN_QUEUE_CHECKS} seconds. Press Ctrl+C to stop.")
@@ -700,6 +721,7 @@ def main():
         browser_context.add_init_script(STATUS_BAR_SCRIPT)
         try:
             while True:
+                made_progress()
                 application = server.next_application()
                 if not application:
                     time.sleep(SECONDS_BETWEEN_QUEUE_CHECKS)
