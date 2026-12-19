@@ -89,6 +89,12 @@ PHONE_COUNTRY_CODES = {   # longest first when matching
 }
 
 
+# "Alexandria University", "Startup Weekend Cairo 2014", "University of London": the city names something else.
+NAMED_AFTER_A_CITY = re.compile(
+    r"(?i)\b(university|universität|université|college|institute|school|academy|weekend|summit|conference|"
+    r"hackathon|meetup|expo|marathon|festival|bank|hospital|airport|club|league|chapter)\b")
+
+
 def where_the_person_lives(cv_text: str, phone: str = "") -> dict:
     """{"city", "country"} found without AI: the phone number's country code, and the first known city in the CV
     (the top first, where the contact details are) in that country (any country when there's no phone). A city
@@ -102,7 +108,8 @@ def where_the_person_lives(cv_text: str, phone: str = "") -> dict:
     top = "\n".join(text.splitlines()[:40])
     for part in (top, text):
         hits = sorted((match.start(), city) for city in KNOWN_CITIES
-                      for match in [re.search(rf"(?<![\w-]){re.escape(city)}(?![\w-])", part)] if match)
+                      for match in re.finditer(rf"(?<![\w-]){re.escape(city)}(?![\w-])", part)
+                      if not NAMED_AFTER_A_CITY.search(part[max(0, match.start() - 40):match.end() + 25]))
         hits = [city for _, city in hits if not phone_country or KNOWN_CITIES[city] == phone_country]
         if hits:
             return {"city": hits[0].title(), "country": KNOWN_CITIES[hits[0]]}
