@@ -689,6 +689,7 @@ def main():
     global ON_SERVER
     ON_SERVER = arguments.on_server
     form_filling.use_plain_sleep = ON_SERVER
+    form_filling.on_progress = made_progress
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")     # so “quotes” show right in PowerShell
     job_report.keep_what_is_printed()          # for the Failed forms page
 

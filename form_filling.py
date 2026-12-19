@@ -116,6 +116,7 @@ DESCRIBE_FIELDS_SCRIPT = """
 # made inside the page (wait_for_timeout) can last forever there. use_plain_sleep (set by --on-server) pauses
 # in Python instead. On a PC, pausing inside Playwright lets the blue bar's buttons reach the helper meanwhile.
 use_plain_sleep = False
+on_progress = None          # called after every field filled (the server's watchdog: the helper isn't stuck)
 
 
 def pause(page_or_frame, milliseconds: float) -> None:
@@ -162,6 +163,8 @@ def show_field(element) -> None:
 def pause_after_field(page, note: str = "") -> None:
     """A screenshot of the field just filled (recording.py), then the wait set in Settings."""
     recording.shot(page, note)
+    if on_progress:
+        on_progress()
     if seconds_between_fields > 0:
         try:
             pause(page, seconds_between_fields * 1000)
@@ -190,6 +193,11 @@ def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
         for field in fields:
             element = frame.locator(f'[data-job-finder-field="{field["number"]}"]')
             try:
+                if element.count() == 0:
+                    # The form was drawn again since it was read (Okta's Greenhouse frame does): the marks are gone.
+                    # Waiting for each field would take 30 s apiece; the next round (1.5 s) reads the form afresh.
+                    print("     (the form changed while filling it: reading it again)")
+                    break
                 if field["type"] == "file":
                     if not field["is_empty"]:
                         continue                  # a file is there already: not again on every change of the page
