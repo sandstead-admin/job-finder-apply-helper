@@ -9,7 +9,7 @@ Before it starts and before each job it updates itself from the site if a newer 
   4. you click "I applied" or "Skip" on the bar, and it moves to the next one.
 It never presses Submit and never sends anything to the job site on its own.
 
-Start it with start-helper.ps1, or:  python apply_helper.py --server https://sandstead.tech:3001
+Start it with start-helper.ps1, or:  python apply_helper.py --server https://jobbot.tech
 The first time it asks for your helper key (Account page → "Make a helper key") and keeps it in
 helper-key.txt next to this file. The browser keeps its own profile in browser-profile/, so sites you
 log in to stay logged in next time.
@@ -702,7 +702,7 @@ def show_message(page, message: str) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Open your queued job applications in a browser you can see.")
-    parser.add_argument("--server", default="https://sandstead.tech:3001", help="the job finder site's address")
+    parser.add_argument("--server", default="https://jobbot.tech", help="the job finder site's address")
     parser.add_argument("--browser", default="msedge", choices=["msedge", "chrome"], help="which installed browser to use")
     parser.add_argument("--on-server", action="store_true",
                         help="on the job finder's server: a browser nobody sees, always sending by itself")

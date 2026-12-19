@@ -1,7 +1,7 @@
 # Starts the apply helper on this PC. Easiest: double-click start-helper.cmd, which runs this file.
 # The first run makes a Python environment here (.venv) and installs Playwright; it uses the Edge
 # already on Windows, so no browser is downloaded. Change the address below if your site moves.
-$JobFinderAddress = "https://sandstead.tech:3001"
+$JobFinderAddress = "https://jobbot.tech"
 
 Set-Location $PSScriptRoot
 # Files from a downloaded zip are marked "from the internet"; unmark this folder's files.
