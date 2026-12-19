@@ -63,6 +63,58 @@ def answer_for_field(field: dict, answer: str) -> str:
 EMAIL_ADDRESS = re.compile(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", re.I)
 
 
+# Choice questions on the same topic share an answer even when worded differently ("Will you require visa
+# sponsorship?" and "Do you need sponsorship to work in the UK?"). Topics are narrow on purpose: "needs
+# sponsorship" and "allowed to work" are opposite questions (Yes to one is usually No to the other), so they
+# never lend each other answers. The first topic that fits the question wins.
+QUESTION_TOPICS = [
+    ("needs visa sponsorship", r"sponsor"),
+    ("allowed to work there", r"authori[sz]|right to work|eligible to work|legally (allowed|able|entitled|permitted)|"
+                              r"work permit|permit status|visa status|arbeitserlaubnis|aufenthalt"),
+    ("relocation", r"relocat|umzug|move to"),
+    ("working in the office", r"in (the )?office|on-?site|onsite|hybrid|days (a|per) week|commut"),
+    ("notice period / start", r"notice period|kündigungsfrist|start date|earliest|when can you start|available to start"),
+    ("salary", r"salary|compensation|pay expectation|gehalt|rémunération"),
+    ("where you heard of the job", r"hear(d)? (about|of)|find out about|how did you (find|learn)|where did you (find|see|learn)|referr"),
+    ("age 18 or over", r"18 years|over 18|at least 18|age of 18"),
+    ("gender", r"gender|geschlecht"),
+    ("ethnicity", r"ethnic|race\b|racial"),
+    ("disability", r"disabilit|behinderung"),
+    ("veteran", r"veteran|military"),
+    ("criminal record", r"criminal|convict"),
+    ("background check", r"background check|screening"),
+    ("english level", r"english (level|proficien|skill)"),
+    ("german level", r"german (level|proficien|skill)|deutschkenntnisse"),
+    ("non-compete", r"non-?compete|restrictive covenant"),
+    ("worked here before", r"(previously|ever) (been )?(employed|worked)|former employee"),
+]
+YES_WORDS = re.compile(r"(?i)^\s*(yes|ja|oui|si|sí|true)\b")
+NO_WORDS = re.compile(r"(?i)^\s*(no|nein|non|false)\b|\bnot\b|\bdon.?t\b|\bnever\b")
+
+
+def topic_of(question: str) -> str | None:
+    for topic, pattern in QUESTION_TOPICS:
+        if re.search(pattern, question or "", re.I):
+            return topic
+    return None
+
+
+def choice_from_topic_answer(choices: list[str], answer: str) -> str:
+    """An answer given to another question on the same topic, as one of these choices, or '' if it can't be:
+    the same choice, a yes / no meaning ("I do not have a permit" -> "No"), or a choice sharing its words."""
+    found = form_filling.best_choice(choices, answer)
+    if found:
+        return found
+    meaning = "yes" if YES_WORDS.search(answer) else "no" if NO_WORDS.search(answer) else ""
+    if meaning:
+        same_meaning = [choice for choice in choices if re.match(rf"(?i)\s*{meaning}\b", choice)]
+        if len(same_meaning) == 1:
+            return same_meaning[0]
+    answer_words = telling_words(answer)
+    best = max(choices, key=lambda choice: len(answer_words & telling_words(choice)), default="")
+    return best if best and answer_words & telling_words(best) else ""
+
+
 class LocalAnswersMap:
     def __init__(self, path: Path = MAP_FILE):
         self.path = path
@@ -142,7 +194,30 @@ class LocalAnswersMap:
                     how = f'close {score:.2f} to "{entry["question"][:50]}"'
             if not best or score + rank > best[0]:
                 best = (score + rank, value, how)
-        return (best[1], best[2]) if best else None
+        if best:
+            return best[1], best[2]
+        return self.answer_from_the_same_topic(field)
+
+    def answer_from_the_same_topic(self, field: dict) -> tuple[str, str] | None:
+        """For choice questions only: the answer to the most alike saved question on the same topic
+        (QUESTION_TOPICS), fitted to this question's choices. Text questions are left to the closer matching."""
+        choices = field.get("options") or (["Yes", "No"] if field["type"] == "checkbox" else [])
+        topic = topic_of(field["label"])
+        if not choices or not topic:
+            return None
+        label_words = telling_words(field["label"])
+        best = None                                  # (score, answer, saved question)
+        for entry in self.entries:
+            if topic_of(entry["question"]) != topic:
+                continue
+            value = choice_from_topic_answer(choices, entry["answer"])
+            if not value:
+                continue
+            entry_words = telling_words(entry["question"])
+            score = len(label_words & entry_words) / max(len(label_words | entry_words), 1) + SOURCE_RANK.get(entry["source"], 0) / 10
+            if not best or score > best[0]:
+                best = (score, value, entry["question"])
+        return (best[1], f'same topic ({topic}) as "{best[2][:50]}"') if best else None
 
 
 answers_map = LocalAnswersMap()

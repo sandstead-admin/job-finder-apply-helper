@@ -253,6 +253,11 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                     print("  " + message)
                     checked_signatures[tab] = form_filling.form_signature(tab)
                     continue
+                if tab in tabs_with_a_form:
+                    # The form was here a moment ago: the page is busy (Ashby locks its boxes while it reads the
+                    # CV, "Parsing your resume..."). Look again shortly instead of saying there's no form.
+                    look_again_at[tab] = time.monotonic() + SECONDS_BEFORE_LOOKING_AGAIN
+                    continue
                 may_click = apply_clicks < MAX_APPLY_CLICKS and tab.url not in pages_already_clicked_on
                 apply_link = form_filling.find_apply_link(tab) if may_click else None
                 if apply_link:

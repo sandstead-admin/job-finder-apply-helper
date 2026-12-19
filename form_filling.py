@@ -651,6 +651,7 @@ OPEN_CHOICES_SCRIPT = """
     const text = (option.innerText || option.textContent || "").replace(/\\s+/g, " ").trim();
     if (!box.width || !box.height || !text || seen.has(text) || option.getAttribute("aria-disabled") === "true") return;
     if (/^(no options|no results|loading|searching|keine|nothing found)/i.test(text)) return;
+    if (option.matches("button[aria-pressed], [data-job-finder-toggle]")) return;   // Yes / No buttons of other questions
     seen.add(text);
     choices.push(text);
   });
