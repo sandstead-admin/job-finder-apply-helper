@@ -38,6 +38,8 @@ NOT_AN_APPLICATION_PATTERN = (r"subscri|newsletter|job ?alerts?\b|jobalert|e-?ma
 # Reads every visible form field with the words that describe it (label, name, id, placeholder...).
 DESCRIBE_FIELDS_SCRIPT = """
 (notAnApplicationPattern) => {
+  const onlyACountryCode = (element) => /^\\s*\\+?\\d{0,4}\\s*$/.test(element.value || "") &&
+    (element.type === "tel" || /phone|mobile|tel/i.test((element.name || "") + " " + (element.id || "") + " " + (element.autocomplete || "")));
   const notAnApplication = new RegExp(notAnApplicationPattern, "i");
   // The words around a field: its form's and up to 6 surrounding boxes' id, class, action and labels,
   // and the first words of its form. A small login form counts as not an application (below).
@@ -98,7 +100,7 @@ DESCRIBE_FIELDS_SCRIPT = """
     }
     const required = element.required || element.getAttribute("aria-required") === "true" ||
       (type === "file" && /\\*|required|mandatory|pflicht|erforderlich|obligatoire|مطلوب/i.test(labelTexts.join(" ") + " " + aroundText));
-    fields.push({ number: String(index), type, words: (describedWords + " | " + aroundText).toLowerCase(), is_empty: !element.value,
+    fields.push({ number: String(index), type, words: (describedWords + " | " + aroundText).toLowerCase(), is_empty: !element.value || onlyACountryCode(element),
                   required, tag: element.tagName.toLowerCase(), outside_the_application: isOutsideTheApplication(element) });
   });
   return fields;
@@ -150,6 +152,18 @@ def pause_after_field(page, note: str = "") -> None:
             pass
 
 
+def type_phone_number(element, phone: str) -> None:
+    """Phone boxes with a country list beside them (often already "+31" for the Netherlands): the box is cleared
+    and the international number typed in key by key, so the country list switches by itself (+20 -> Egypt).
+    If the box then doesn't hold the number's digits, it's filled directly."""
+    element.fill("")
+    element.press_sequentially(phone, delay=40)
+    element.page.wait_for_timeout(300)
+    digits_wanted = re.sub(r"\D", "", phone)[-6:]
+    if digits_wanted not in re.sub(r"\D", "", element.input_value() or ""):
+        element.fill(phone)
+
+
 def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
     """Fill what fits in every frame of the page. Returns what was filled, for the bar at the top."""
     filled = []
@@ -188,7 +202,10 @@ def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
                 value = value_for(profile_field, profile) if profile_field else ""
                 if value and field["tag"] != "textarea":
                     show_field(element)
-                    element.fill(value)
+                    if field["type"] == "tel":
+                        type_phone_number(element, value)
+                    else:
+                        element.fill(value)
                     filled.append(profile_field.replace("_", " "))
                     print(f"     {profile_field.replace('_', ' ')}  ->  {value[:60]}   (your profile)")
                     pause_after_field(page, f"{profile_field.replace('_', ' ')} -> {value[:60]}")
@@ -292,6 +309,8 @@ def answer_cookie_banner(page) -> str:
 # passwords, files, hidden or locked fields, or fields in a newsletter, search or login box.
 DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
 ([idPrefix, notAnApplicationPattern]) => {
+  const onlyACountryCode = (element) => /^\\s*\\+?\\d{0,4}\\s*$/.test(element.value || "") &&
+    (element.type === "tel" || /phone|mobile|tel/i.test((element.name || "") + " " + (element.id || "") + " " + (element.autocomplete || "")));
   const notAnApplication = new RegExp(notAnApplicationPattern, "i");
   const clean = (text) => (text || "").replace(/\\s+/g, " ").trim();
   const labelOf = (element) => {
@@ -464,7 +483,7 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
       fields.push({ id, label: fullLabel(element, ownLabel, false), type: "select", options, required: element.required });
       return;
     }
-    if (element.value) return;
+    if (element.value && !onlyACountryCode(element)) return;
     const id = `${idPrefix}-${number++}`;
     element.setAttribute("data-job-finder-ai", id);
     fields.push({ id, label: fullLabel(element, labelOf(element), false), type: element.tagName === "TEXTAREA" ? "textarea" : type, options: [],
@@ -540,7 +559,8 @@ APPLY_AI_ANSWER_SCRIPT = """
     if (!option) return false;
     first.value = option.value; tell(first); mark(first); return true;
   }
-  if (first.value) return false;                                           // the person typed something already
+  const onlyACountryCode = (element) => /^\\s*\\+?\\d{0,4}\\s*$/.test(element.value || "") && element.type === "tel";
+  if (first.value && !onlyACountryCode(first)) return false;              // the person typed something already
   const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(first), "value").set;
   setter.call(first, value);           // so sites built with React notice the new value too
   tell(first); mark(first); return true;
@@ -581,7 +601,8 @@ CURRENT_VALUES_SCRIPT = """
     } else if (element.tagName === "SELECT") {
       values[id] = element.selectedIndex > 0 ? element.options[element.selectedIndex].text.trim() : "";
     } else {
-      values[id] = (element.value || "").trim();
+      const value = (element.value || "").trim();
+      values[id] = element.type === "tel" && /^\\+?\\d{0,4}$/.test(value) ? "" : value;
     }
   });
   return values;
@@ -922,6 +943,7 @@ EMPTY_REQUIRED_SCRIPT = """
     const isEmpty = element.type === "checkbox"
         ? !(element.checked || (element.name && document.querySelector(`input[type=checkbox][name="${CSS.escape(element.name)}"]:checked`)))
       : element.type === "radio" ? !document.querySelector(`input[name="${CSS.escape(element.name)}"]:checked`)
+      : element.type === "tel" ? /^\\s*\\+?\\d{0,4}\\s*$/.test(element.value || "")
       : !(element.value || "").trim() && !(element.innerText || "").trim();
     if (isEmpty) empty.push((element.getAttribute("aria-label") || element.name || element.id || element.type || "").slice(0, 60));
   });
