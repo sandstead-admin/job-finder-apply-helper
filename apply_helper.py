@@ -187,6 +187,12 @@ class JobFinderServer:
                           params={"note": note[:300], "seconds_in": f"{seconds_in:.1f}"}, data=picture,
                           headers={"Content-Type": "image/jpeg"}, timeout=30)
 
+    def application_status(self, application_id: int) -> dict:
+        """Assisted apply: the job's status on the site (the person may mark it sent or skipped there)."""
+        response = self.session.get(f"{self.server_address}/api/helper/applications/{application_id}", timeout=20)
+        response.raise_for_status()
+        return response.json()
+
     def set_status(self, application_id: int, status: str, note: str = "") -> None:
         self.session.put(f"{self.server_address}/api/helper/applications/{application_id}",
                          json={"status": status, "note": note}, timeout=30)
@@ -232,7 +238,18 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     ai_still_answering = {}                          # tab -> the AI request whose answers are still coming
     scan_number = 0
     human_check_seen_at = {}                         # tab -> when a "checking your browser" page was first seen
-    by_itself = bool((application.get("apply_by_itself") or ON_SERVER) and server)   # Settings: "Send applications by itself"
+    # Assisted apply: the person is at the screen for this one (a CAPTCHA). Fill it, then wait for them with no
+    # time limit: no skipping the CAPTCHA, no sending by itself; done at the site's thank-you page, or when the
+    # person marks it on the site's popup (looked at every few seconds) or on the bar here.
+    assisted = bool(application.get("assisted"))
+    status_looked_at = time.monotonic()
+    by_itself = bool((application.get("apply_by_itself") or ON_SERVER) and server) and not assisted   # Settings: "Send applications by itself"
+    if assisted:
+        print("  Assisted apply: filling it, then waiting for you (solve the CAPTCHA and press the site's Submit).")
+        try:
+            job_tab.bring_to_front()
+        except Exception:
+            pass
     form_filling.seconds_between_fields = float(application.get("seconds_between_fields") or 0)
     if form_filling.seconds_between_fields:
         print(f"  Going slowly: {form_filling.seconds_between_fields:g} s between fields (Settings -> Applying).")
@@ -257,7 +274,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 if slowness != form_filling.seconds_between_fields:
                     form_filling.seconds_between_fields = slowness
                     print(f"  Seconds between fields: {slowness:g} now.")
-                if bool(application.get("apply_by_itself") or ON_SERVER) != by_itself:
+                if bool(application.get("apply_by_itself") or ON_SERVER) != by_itself and not assisted:
                     by_itself = bool(application.get("apply_by_itself") or ON_SERVER)
                     started_at = time.monotonic()      # its time limits count from now
                     print(f"  Send applications by itself: {'on' if by_itself else 'off'} now.")
@@ -267,6 +284,15 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
         if not application_tabs:
             return "closed", "All the job's tabs were closed before an answer."
         recording.shot_while_waiting(application_tabs[-1])
+        if assisted and server and time.monotonic() - status_looked_at > SECONDS_BETWEEN_ASSISTED_STATUS_LOOKS:
+            status_looked_at = time.monotonic()
+            try:
+                on_the_site = server.application_status(application["id"])
+                if on_the_site["status"] in ("applied", "skipped", "failed", "closed"):
+                    answers.put((on_the_site["status"], on_the_site["note"] or "Marked on the site (Assisted apply)."))
+                    continue
+            except Exception:
+                pass                                    # the site may be restarting: look again next time
         if ON_SERVER and application.get("person_in_control"):
             # The person took control on the live screen: the helper only watches (and notices a thank-you page)
             if not person_had_control:
@@ -284,7 +310,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
             started_at = time.monotonic()               # its time limits count again from now
             checked_signatures.clear()                  # look at every tab afresh: the person may have changed things
             print("  Control handed back: the helper carries on.")
-        if (application.get("skip_captcha_sites") or by_itself) and server:      # nobody there to solve it
+        if (application.get("skip_captcha_sites") or by_itself) and server and not assisted:      # nobody there to solve it
             captcha = captcha_to_skip(application_tabs, application, human_check_seen_at)
             if captcha:
                 address, captcha_kind = captcha
@@ -386,7 +412,8 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                    for tab in application_tabs if not tab.is_closed()):
                 answers.put(("applied", "The site confirmed the application" + (" (sent by the helper)." if send_clicks else ".")))
                 continue
-        if not tabs_with_a_form and (time.monotonic() - started_at) / 60 > MINUTES_TO_FIND_A_FORM_WITH_YOU and not by_itself:
+        if not tabs_with_a_form and (time.monotonic() - started_at) / 60 > MINUTES_TO_FIND_A_FORM_WITH_YOU \
+                and not by_itself and not assisted:
             # Never waiting forever: nothing to fill showed up (a sign-in wall, or a site the helper can't use).
             answers.put(("skipped", f"No application form showed within {MINUTES_TO_FIND_A_FORM_WITH_YOU} minutes; "
                                     "apply by hand (the site may need you to sign in)."))
@@ -423,6 +450,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
 
 SECONDS_BETWEEN_SETTINGS_LOOKS = 30
 SECONDS_BETWEEN_SETTINGS_LOOKS_ON_SERVER = 4     # "Take control" on the live screen stops the helper within seconds
+SECONDS_BETWEEN_ASSISTED_STATUS_LOOKS = 4         # Assisted apply: "I sent it" on the site's popup reaches the helper quickly
 MOST_MINUTES_PER_JOB_BY_ITSELF = 15
 SECONDS_BEFORE_LOOKING_AGAIN = 5
 MOST_TRIES_PER_QUESTION = 3              # a page that redraws a field (e.g. after the CV is attached) gets it again
@@ -851,7 +879,7 @@ def main():
                     status, note = "failed", f"{type(error).__name__}: {error}"[:400]
                 recording_folder = recording.finish(status, note)
                 server.set_status(application["id"], status, note)
-                if status == "failed" or (status == "skipped" and "CAPTCHA" not in note):
+                if (status == "failed" or (status == "skipped" and "CAPTCHA" not in note)) and not application.get("assisted"):
                     try:                                  # kept on the site's Failed forms page
                         server.report_failed_form(application["id"], job_report.report(status, note, recording_folder))
                         print("  Kept on the site's Failed forms page, with what it saw.")
