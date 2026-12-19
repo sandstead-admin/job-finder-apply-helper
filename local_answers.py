@@ -68,6 +68,8 @@ EMAIL_ADDRESS = re.compile(r"[^@\s]+@[^@\s]+\.[a-z]{2,}", re.I)
 # sponsorship" and "allowed to work" are opposite questions (Yes to one is usually No to the other), so they
 # never lend each other answers. The first topic that fits the question wins.
 QUESTION_TOPICS = [
+    # "Are you allowed to work here WITHOUT sponsorship?" is a right-to-work question (Yes = no sponsorship needed)
+    ("allowed to work there", r"without (any |a |the |visa |the need for |needing |requiring )*(visa )?sponsor"),
     ("needs visa sponsorship", r"sponsor"),
     ("allowed to work there", r"authori[sz]|right to work|eligible to work|legally (allowed|able|entitled|permitted)|"
                               r"work permit|permit status|visa status|arbeitserlaubnis|aufenthalt"),
