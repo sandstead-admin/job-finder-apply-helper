@@ -44,6 +44,9 @@ DESCRIBE_FIELDS_SCRIPT = """
   // The words around a field: its form's and up to 6 surrounding boxes' id, class, action and labels,
   // and the first words of its form. A small login form counts as not an application (below).
   const isOutsideTheApplication = (element) => {
+    // A code the site emailed to prove you're human (Greenhouse's "Security code"): only the person types it.
+    if (/security.?(code|input)|verification.?code|one-?time|\\botp\\b/i.test([element.name, element.id, element.getAttribute("aria-label"),
+          element.getAttribute("autocomplete"), element.getAttribute("placeholder")].join(" "))) return true;
     if ((element.getAttribute("type") || "").toLowerCase() === "search") return true;
     const form = element.closest("form");
     // A small form with a password box and no CV upload is a login form. (Some application forms also
@@ -328,6 +331,9 @@ DESCRIBE_FIELDS_FOR_AI_SCRIPT = """
     return once.join(" ") || clean(element.name) || clean(element.id);
   };
   const isOutsideTheApplication = (element) => {
+    // A code the site emailed to prove you're human (Greenhouse's "Security code"): only the person types it.
+    if (/security.?(code|input)|verification.?code|one-?time|\\botp\\b/i.test([element.name, element.id, element.getAttribute("aria-label"),
+          element.getAttribute("autocomplete"), element.getAttribute("placeholder")].join(" "))) return true;
     const form = element.closest("form");
     if (form && form.querySelector("input[type=password]") && !form.querySelector("input[type=file]") &&
         form.querySelectorAll("input:not([type=hidden]):not([type=password]):not([type=submit]):not([type=button]), textarea, select").length < 5) return true;
@@ -880,6 +886,9 @@ CAPTCHA_ON_PAGE_SCRIPT = """
   if (/just a moment|attention required|verify you are human|checking your browser|press & hold|are you a robot/.test(pageWords)) {
     return "human check page";
   }
+  // Greenhouse and others: "A verification code was sent to you@... enter the code to confirm you're a human"
+  const allWords = (document.body ? document.body.innerText : "").toLowerCase();
+  if (/(verification|security) code (was|has been) sent|code to confirm you.?re (a )?human/.test(allWords)) return "code sent by email";
   return "";
 }
 """
