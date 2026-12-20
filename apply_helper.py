@@ -377,10 +377,21 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 may_click = apply_clicks < MAX_APPLY_CLICKS and tab.url not in pages_already_clicked_on
                 apply_link = form_filling.find_apply_link(tab) if may_click else None
                 if apply_link:
-                    apply_clicks += 1
-                    pages_already_clicked_on.add(tab.url)
+                    page_clicked = tab.url
                     print(f"  Following “{(apply_link.inner_text(timeout=2000) or '').strip()}” on {tab.url}")
-                    apply_link.click(timeout=5000, no_wait_after=True)   # the loop sees the next page itself
+                    try:
+                        apply_link.click(timeout=5000, no_wait_after=True)   # the loop sees the next page itself
+                    except Exception:
+                        # Something covers the button (a "create an account" box, a banner): click it from
+                        # inside the page instead. Failing that too, the page is looked at again shortly,
+                        # and it doesn't count as clicked (2026-12-20: a nofluffjobs job stayed on "no form").
+                        try:
+                            apply_link.evaluate("element => element.click()", timeout=3000)
+                        except Exception:
+                            look_again_at[tab] = time.monotonic() + SECONDS_BEFORE_LOOKING_AGAIN
+                            raise
+                    apply_clicks += 1
+                    pages_already_clicked_on.add(page_clicked)
                     checked_signatures.pop(tab, None)  # look at this tab again once it has moved on
                 else:
                     show_message(tab, f"{title}: no application form on this page yet. Go to the form (log in if "

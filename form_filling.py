@@ -283,6 +283,8 @@ FIND_APPLY_LINK_SCRIPT = """
     if (!text || text.length >= 40 || !applyWords.some((word) => text === word || text.startsWith(word))) continue;
     const box = element.getBoundingClientRect();
     if (!box.width || !box.height || getComputedStyle(element).visibility === "hidden") continue;
+    // Not clickable yet (nofluffjobs keeps its Apply button disabled while the page starts): looked at again shortly
+    if (element.disabled || element.getAttribute("aria-disabled") === "true") continue;
     element.setAttribute("data-job-finder-apply", "1");
     return text;
   }
