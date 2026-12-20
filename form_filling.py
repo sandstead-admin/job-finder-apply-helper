@@ -1118,6 +1118,29 @@ REGISTRATION_ON_PAGE_SCRIPT = """
 """
 
 
+# A page with no form whose way forward is a Join / Sign up button (Talmatic's "Apply as a contractor" page,
+# 2026-12-20): applying there starts with making an account, which is the person's own decision.
+JOIN_BUTTON_SCRIPT = """
+() => {
+  const visible = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+  const words = /^(join( us| now| for free| talent pool| our network)?|sign ?up|register|create (an |my |your )?account|become a member)$/i;
+  for (const element of document.querySelectorAll("a, button, [role=button]")) {
+    const text = (element.innerText || element.getAttribute("aria-label") || "").replace(/\\s+/g, " ").trim();
+    if (visible(element) && words.test(text)) return text;
+  }
+  return "";
+}
+"""
+
+
+def join_button_on_page(page) -> str:
+    """The text of a visible Join / Sign up button on the page, or ''."""
+    try:
+        return page.evaluate(JOIN_BUTTON_SCRIPT)
+    except Exception:
+        return ""
+
+
 def registration_on_page(page) -> str:
     """What shows that this page's form makes an account on the site, or ''. Every frame is looked at."""
     for frame in page.frames:

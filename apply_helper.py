@@ -248,6 +248,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     browser_check_seen_at = {}                       # tab -> when an unpassed browser check was first seen (server)
     browser_check_looked_at = 0.0                    # when the pages were last judged for one
     browser_check_announced = set()                  # tabs whose browser check was already printed
+    sign_ups_announced = set()                       # sites whose "make an account first" was already printed
     # Assisted apply: the person is at the screen for this one (a CAPTCHA). Fill it, then wait for them with no
     # time limit: no skipping the CAPTCHA, no sending by itself; done at the site's thank-you page, or when the
     # person marks it on the site's popup (looked at every few seconds) or on the bar here.
@@ -432,8 +433,19 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                     pages_already_clicked_on.add(page_clicked)
                     checked_signatures.pop(tab, None)  # look at this tab again once it has moved on
                 else:
-                    show_message(tab, f"{title}: no application form on this page yet. Go to the form (log in if "
-                                      "the site asks); I'll fill it as soon as it appears, also in a new tab.")
+                    join_button = form_filling.join_button_on_page(tab)
+                    if join_button:
+                        # The way on is making an account there: the helper doesn't do that (2026-12-20, Talmatic)
+                        site = urlsplit(tab.url).hostname or "this site"
+                        if site not in sign_ups_announced:
+                            sign_ups_announced.add(site)
+                            print(f"  {site} wants you to make an account first (“{join_button}”): waiting for you.")
+                        show_message(tab, f"{title}: {site} asks you to make an account first (“{join_button}”). "
+                                          "I don't make accounts: join yourself and I'll fill the application "
+                                          "after, or press Skip this job.")
+                    else:
+                        show_message(tab, f"{title}: no application form on this page yet. Go to the form (log in if "
+                                          "the site asks); I'll fill it as soon as it appears, also in a new tab.")
                     # Pages drawn by JavaScript show their Apply button (or form) a little later, without a
                     # new address: look again in a few seconds instead of waiting for a change.
                     look_again_at[tab] = time.monotonic() + SECONDS_BEFORE_LOOKING_AGAIN
