@@ -691,6 +691,8 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
             if value:
                 from_this_pc[field["id"]] = (value, "your profile")
             continue
+        if application.get("answer_mode") == "hard":
+            continue          # Settings -> Applying, hard: the AI answers everything but the profile (the site keeps your own answers)
         found = answers_map.best_answer(field)
         if found:
             from_this_pc[field["id"]] = found
