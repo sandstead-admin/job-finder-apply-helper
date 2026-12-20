@@ -690,6 +690,11 @@ def fill_the_rest_with_ai(tab, server, application: dict, scan_number: int, aske
     if site_answer["answers"]:
         print(f"  {seconds_since(sent_at)}  the site answered {len(site_answer['answers'])} at once:")
         for field_id, value in site_answer["answers"].items():
+            if field_id in site_answer.get("from_rule", []):
+                # a fallback guess for a choice nothing answered: used here, not kept as the answer to that
+                # question (2026-12-20: "Tile" for "existing employee?" was kept and reused)
+                print(f"     {label_of.get(field_id, field_id)[:70]}  ->  {value[:80]}   (a rule, not saved)")
+                continue
             print(f"     {label_of.get(field_id, field_id)[:70]}  ->  {value[:80]}")
             answers_map.learn(label_of.get(field_id, ""), value, "site", save=False)
         answers_map.save()
