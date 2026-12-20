@@ -168,6 +168,13 @@ class JobFinderServer:
         response.raise_for_status()
         return response.json()
 
+    def blocked_on_server(self, address: str, check_kind: str) -> dict:
+        """The site's browser check doesn't let the server's browser through: its jobs go to the PC queue."""
+        response = self.session.post(f"{self.server_address}/api/helper/blocked-on-server",
+                                     json={"url": address, "captcha_kind": check_kind}, timeout=30)
+        response.raise_for_status()
+        return response.json()
+
     def captcha_found(self, address: str, captcha_kind: str) -> dict:
         """Marks the site as asking for a CAPTCHA; the site skips the person's other queued jobs there."""
         response = self.session.post(f"{self.server_address}/api/helper/captcha-found",
@@ -238,6 +245,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     ai_still_answering = {}                          # tab -> the AI request whose answers are still coming
     scan_number = 0
     human_check_seen_at = {}                         # tab -> when a "checking your browser" page was first seen
+    browser_check_seen_at = {}                       # the same, for handing a job to the PC (server, Assisted pilot)
     # Assisted apply: the person is at the screen for this one (a CAPTCHA). Fill it, then wait for them with no
     # time limit: no skipping the CAPTCHA, no sending by itself; done at the site's thank-you page, or when the
     # person marks it on the site's popup (looked at every few seconds) or on the bar here.
@@ -310,10 +318,22 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
             started_at = time.monotonic()               # its time limits count again from now
             checked_signatures.clear()                  # look at every tab afresh: the person may have changed things
             print("  Control handed back: the helper carries on.")
-        # On the server, a CAPTCHA, a Cloudflare check or an account form goes to the helper on the person's PC:
-        # their own browser at home gets through where the server's is stopped (Himalayas, 2026-12-20).
-        hand_to_the_pc = bool(ON_SERVER and assisted)
-        if server and (hand_to_the_pc or ((application.get("skip_captcha_sites") or by_itself) and not assisted)):
+        # On the server's live screen the person solves CAPTCHAs. Only a browser check that doesn't let the server's
+        # browser through (Cloudflare's "Just a moment / Verify you are human", Himalayas 2026-12-20) goes to the
+        # helper on the person's PC, whose own browser at home gets through.
+        if ON_SERVER and assisted and server:
+            blocked = browser_check_not_passed(application_tabs, browser_check_seen_at)
+            if blocked:
+                address, check_kind = blocked
+                try:
+                    domain = server.blocked_on_server(address, check_kind)["domain"]
+                except Exception:
+                    domain = urlsplit(address).hostname or address
+                close_job_tabs(browser_context, first_tab)
+                print(f"  {check_kind} on {domain} didn't let the server's browser through in "
+                      f"{SECONDS_BEFORE_HANDING_TO_THE_PC} s: handed to the helper on your PC, with the site's other jobs.")
+                return "skipped", f"Skipped: {domain}'s browser check wasn't passed on the server ({check_kind})."
+        if server and (application.get("skip_captcha_sites") or by_itself) and not assisted:      # nobody there to solve it
             captcha = captcha_to_skip(application_tabs, application, human_check_seen_at)
             if captcha:
                 address, captcha_kind = captcha
@@ -322,12 +342,9 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 except Exception:
                     domain = address
                 close_job_tabs(browser_context, first_tab)
-                if hand_to_the_pc:
-                    print(f"  {captcha_kind} on {domain}: handed to the helper on your PC, with every job waiting there.")
-                else:
-                    print(f"  {captcha_kind} on {domain}: skipped, with every queued job going there (Settings).")
+                print(f"  {captcha_kind} on {domain}: skipped, with every queued job going there (Settings).")
                 return "skipped", f"Skipped: {domain} asks for a CAPTCHA ({captcha_kind})."
-        if server and (by_itself or hand_to_the_pc):   # making an account there is the person's own decision
+        if by_itself and server:                     # making an account there is the person's own decision
             registration = registration_to_skip(application_tabs, application)
             if registration:
                 address, sign = registration
@@ -336,8 +353,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 except Exception:
                     domain = urlsplit(address).hostname or address
                 close_job_tabs(browser_context, first_tab)
-                print(f"  {domain} makes you an account to apply ({sign}): "
-                      + ("handed to the helper on your PC." if hand_to_the_pc else "skipped, with every queued job going there."))
+                print(f"  {domain} makes you an account to apply ({sign}): skipped, with every queued job going there.")
                 return "skipped", f"Skipped: {domain} needs an account (registration); not done by itself."
         for tab in application_tabs:
             try:
@@ -511,6 +527,27 @@ def send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_
 
 
 SECONDS_A_HUMAN_CHECK_MAY_TAKE = 12      # "Checking your browser..." pages often let you through by themselves
+# On the server's live screen: a browser check page still there after this long (the person had time to tick
+# it) didn't let the server's browser through. Full-page checks only: a CAPTCHA inside a form is the person's.
+SECONDS_BEFORE_HANDING_TO_THE_PC = 90
+BROWSER_CHECK_KINDS = ("human check page", "Cloudflare Turnstile", "DataDome")
+
+
+def browser_check_not_passed(application_tabs: list, seen_at: dict) -> tuple[str, str] | None:
+    """(the tab's address, the kind of check) when a tab has shown a full-page browser check (no form on the page)
+    for SECONDS_BEFORE_HANDING_TO_THE_PC: the site doesn't let the server's browser through."""
+    for tab in application_tabs:
+        try:
+            check_kind = form_filling.captcha_on_page(tab)
+            is_a_browser_check = check_kind in BROWSER_CHECK_KINDS and not form_filling.page_has_a_form(tab)
+        except Exception:
+            continue                                   # the page is changing: look next time
+        if not is_a_browser_check:
+            seen_at.pop(tab, None)
+            continue
+        if time.monotonic() - seen_at.setdefault(tab, time.monotonic()) >= SECONDS_BEFORE_HANDING_TO_THE_PC:
+            return tab.url or "", check_kind
+    return None
 
 
 def on_captcha_site(host: str, address: str, mark: str) -> bool:
