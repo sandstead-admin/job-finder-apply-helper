@@ -247,6 +247,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     human_check_seen_at = {}                         # tab -> when a "checking your browser" page was first seen
     browser_check_seen_at = {}                       # tab -> when an unpassed browser check was first seen (server)
     browser_check_looked_at = 0.0                    # when the pages were last judged for one
+    browser_check_announced = set()                  # tabs whose browser check was already printed
     # Assisted apply: the person is at the screen for this one (a CAPTCHA). Fill it, then wait for them with no
     # time limit: no skipping the CAPTCHA, no sending by itself; done at the site's thank-you page, or when the
     # person marks it on the site's popup (looked at every few seconds) or on the bar here.
@@ -327,6 +328,16 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
             browser_check_looked_at = time.monotonic()
             give_up_seconds = float(application.get("browser_check_give_up_seconds") or BROWSER_CHECK_GIVE_UP_SECONDS)
             blocked = browser_check_not_passed(application_tabs, browser_check_seen_at, give_up_seconds)
+            # Say so while it waits (2026-12-20: CV-Library's box sat there 90 s with nothing on the screen)
+            for tab, first_seen in browser_check_seen_at.items():
+                seconds_left = max(0, round(give_up_seconds - (time.monotonic() - first_seen)))
+                if not blocked and not tab.is_closed():
+                    if tab not in browser_check_announced:
+                        browser_check_announced.add(tab)
+                        print(f"  A browser check (Cloudflare) on {urlsplit(tab.url).hostname}: waiting up to "
+                              f"{give_up_seconds:g} s for it to pass, then the job goes to the helper on your PC.")
+                    show_message(tab, f"{title}: Cloudflare check found. Tick it if you can; not passed in {seconds_left} s, "
+                                      "this job (and the site's others) goes to the helper on your PC.")
             if blocked:
                 address, check_kind = blocked
                 try:
