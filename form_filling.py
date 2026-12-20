@@ -172,6 +172,111 @@ def pause_after_field(page, note: str = "") -> None:
             pass
 
 
+# ---------------------------------------------------------------- phone numbers in two parts (country + number)
+# Country dial codes, longest first when matching: "+201011269465" -> ("20", "Egypt", "1011269465").
+DIAL_CODES = {
+    "20": "Egypt", "1": "United States", "44": "United Kingdom", "31": "Netherlands", "49": "Germany", "33": "France",
+    "34": "Spain", "39": "Italy", "32": "Belgium", "41": "Switzerland", "43": "Austria", "45": "Denmark", "46": "Sweden",
+    "47": "Norway", "48": "Poland", "351": "Portugal", "353": "Ireland", "358": "Finland", "971": "United Arab Emirates",
+    "966": "Saudi Arabia", "974": "Qatar", "965": "Kuwait", "973": "Bahrain", "968": "Oman", "962": "Jordan",
+    "961": "Lebanon", "212": "Morocco", "216": "Tunisia", "213": "Algeria", "90": "Turkey", "91": "India",
+    "61": "Australia", "64": "New Zealand", "65": "Singapore", "27": "South Africa", "234": "Nigeria", "254": "Kenya",
+    "55": "Brazil", "52": "Mexico", "54": "Argentina", "7": "Russia", "380": "Ukraine", "40": "Romania", "36": "Hungary",
+    "420": "Czech Republic", "30": "Greece", "972": "Israel", "92": "Pakistan", "880": "Bangladesh", "63": "Philippines",
+    "60": "Malaysia", "62": "Indonesia", "66": "Thailand", "84": "Vietnam", "81": "Japan", "82": "South Korea", "86": "China",
+}
+COUNTRY_NAME_WORDS = {"Egypt": "egypt|مصر|ägypten|egypte|égypte|egipto", "United States": "united states|usa|\\bus\\b",
+                      "United Kingdom": "united kingdom|\\buk\\b|great britain"}
+
+
+def split_phone_number(phone: str) -> tuple[str, str, str] | None:
+    """'+20 101 126 9465' -> ('20', 'Egypt', '1011269465'); None when it isn't an international number."""
+    if not phone.strip().startswith(("+", "00")):
+        return None
+    digits = re.sub(r"\D", "", phone).removeprefix("00") if phone.strip().startswith("00") else re.sub(r"\D", "", phone)
+    for length in (3, 2, 1):
+        code = digits[:length]
+        if code in DIAL_CODES:
+            return code, DIAL_CODES[code], digits[length:].lstrip("0")
+    return None
+
+
+# Marks the country part next to a phone box: a drop-down whose choices are countries or dial codes, or a country
+# picker button (intl-tel-input's flag, "+31 ▾"). Looks in the phone box's surroundings, a few levels up.
+FIND_COUNTRY_PART_SCRIPT = """
+(phoneBox) => {
+  document.querySelectorAll("[data-job-finder-country]").forEach((element) => element.removeAttribute("data-job-finder-country"));
+  const shown = (element) => { const box = element.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+  const dialCode = /\\+\\s?\\d{1,4}\\b/;
+  let around = phoneBox.parentElement;
+  for (let level = 0; around && level < 4 && around.tagName !== "FORM"; level += 1, around = around.parentElement) {
+    for (const choice of around.querySelectorAll("select")) {
+      if (choice === phoneBox || !shown(choice)) continue;
+      const choices = [...choice.options].map((option) => option.text);
+      const countryLike = choices.filter((text) => dialCode.test(text)).length >= 5 ||
+                          choices.some((text) => /egypt|germany|netherlands|united kingdom/i.test(text));
+      if (countryLike) { choice.setAttribute("data-job-finder-country", "select"); return "select"; }
+    }
+    const picker = around.querySelector(".iti__selected-country, .iti__selected-flag, .iti__flag-container button, " +
+      "[class*='country-select' i] button, [class*='flag-dropdown' i], [aria-label*='country' i][role=combobox], " +
+      "button[aria-label*='country' i], [class*='CountrySelect' i]");
+    if (picker && picker !== phoneBox && shown(picker)) { picker.setAttribute("data-job-finder-country", "picker"); return "picker"; }
+  }
+  return "";
+}
+"""
+
+
+def set_phone_country(frame, kind: str, code: str, country: str) -> bool:
+    """Sets the marked country part to the phone's country (a drop-down choice, or a picker's list entry)."""
+    country_part = frame.locator("[data-job-finder-country]").first
+    name_words = re.compile(COUNTRY_NAME_WORDS.get(country, re.escape(country.lower())), re.I)
+    code_words = re.compile(r"\+\s?" + code + r"(?!\d)")
+    if kind == "select":
+        choices = country_part.evaluate("select => [...select.options].map((option) => option.text)")
+        wanted = next((text for text in choices if name_words.search(text) and code_words.search(text)), None) or \
+            next((text for text in choices if name_words.search(text)), None) or \
+            next((text for text in choices if code_words.search(text)), None)
+        if not wanted:
+            return False
+        country_part.select_option(label=wanted)
+        return True
+    country_part.click(timeout=3000)                     # opens the picker's list of countries
+    pause(frame.page, 400)
+    for entry in (f'[data-dial-code="{code}"]:visible', f'[data-country-code="{country[:2].lower()}"]:visible'):
+        options = frame.locator(entry)
+        if options.count():
+            options.first.click(timeout=3000)
+            return True
+    by_name = frame.get_by_role("option", name=name_words)
+    if by_name.count():
+        by_name.first.click(timeout=3000)
+        return True
+    frame.page.keyboard.press("Escape")
+    return False
+
+
+def fill_phone_in_two_parts(frame, element, phone: str) -> str:
+    """A phone box with a country part beside it: the country (Egypt +20) goes in that part, and the rest of the
+    number (1011269465) in the box. Returns what was done ('' when there's no country part or it couldn't be set)."""
+    parts = split_phone_number(phone)
+    if not parts:
+        return ""
+    code, country, national_number = parts
+    try:
+        kind = element.evaluate(FIND_COUNTRY_PART_SCRIPT)
+        if not kind or not set_phone_country(frame, kind, code, country):
+            return ""
+        pause(frame.page, 300)
+        element.fill("")
+        element.press_sequentially(national_number, delay=40)
+        if national_number[-6:] not in re.sub(r"\D", "", element.input_value() or ""):
+            element.fill(national_number)
+        return f"{country} (+{code}) and {national_number}"
+    except Exception:
+        return ""
+
+
 def type_phone_number(element, phone: str) -> None:
     """Phone boxes with a country list beside them (often already "+31" for the Netherlands): the box is cleared
     and the international number typed in key by key, so the country list switches by itself (+20 -> Egypt).
@@ -227,7 +332,10 @@ def fill_form(page, profile: dict, cv_file_path: str | None) -> list[str]:
                 value = value_for(profile_field, profile) if profile_field else ""
                 if value and field["tag"] != "textarea":
                     show_field(element)
-                    if field["type"] == "tel":
+                    in_two_parts = fill_phone_in_two_parts(frame, element, value) if profile_field == "phone" else ""
+                    if in_two_parts:
+                        value = in_two_parts               # the country part and the rest of the number
+                    elif field["type"] == "tel":
                         type_phone_number(element, value)
                     else:
                         element.fill(value)
