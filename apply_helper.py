@@ -310,7 +310,10 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
             started_at = time.monotonic()               # its time limits count again from now
             checked_signatures.clear()                  # look at every tab afresh: the person may have changed things
             print("  Control handed back: the helper carries on.")
-        if (application.get("skip_captcha_sites") or by_itself) and server and not assisted:      # nobody there to solve it
+        # On the server, a CAPTCHA, a Cloudflare check or an account form goes to the helper on the person's PC:
+        # their own browser at home gets through where the server's is stopped (Himalayas, 2026-12-20).
+        hand_to_the_pc = bool(ON_SERVER and assisted)
+        if server and (hand_to_the_pc or ((application.get("skip_captcha_sites") or by_itself) and not assisted)):
             captcha = captcha_to_skip(application_tabs, application, human_check_seen_at)
             if captcha:
                 address, captcha_kind = captcha
@@ -319,9 +322,12 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 except Exception:
                     domain = address
                 close_job_tabs(browser_context, first_tab)
-                print(f"  {captcha_kind} on {domain}: skipped, with every queued job going there (Settings).")
+                if hand_to_the_pc:
+                    print(f"  {captcha_kind} on {domain}: handed to the helper on your PC, with every job waiting there.")
+                else:
+                    print(f"  {captcha_kind} on {domain}: skipped, with every queued job going there (Settings).")
                 return "skipped", f"Skipped: {domain} asks for a CAPTCHA ({captcha_kind})."
-        if by_itself and server:                     # making an account there is the person's own decision
+        if server and (by_itself or hand_to_the_pc):   # making an account there is the person's own decision
             registration = registration_to_skip(application_tabs, application)
             if registration:
                 address, sign = registration
@@ -330,7 +336,8 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                 except Exception:
                     domain = urlsplit(address).hostname or address
                 close_job_tabs(browser_context, first_tab)
-                print(f"  {domain} makes you an account to apply ({sign}): skipped, with every queued job going there.")
+                print(f"  {domain} makes you an account to apply ({sign}): "
+                      + ("handed to the helper on your PC." if hand_to_the_pc else "skipped, with every queued job going there."))
                 return "skipped", f"Skipped: {domain} needs an account (registration); not done by itself."
         for tab in application_tabs:
             try:
