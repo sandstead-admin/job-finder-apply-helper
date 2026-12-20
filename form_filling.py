@@ -943,6 +943,45 @@ def captcha_on_page(page) -> str:
         return ""
 
 
+# Cloudflare's Turnstile box ("Verify you are human") sits in a frame inside a closed shadow root, which the
+# page's own document.querySelectorAll("iframe") can't see (RemoteOK's sign-up box, 2026-12-20). Playwright lists
+# every frame, so it is found from here. Passed, Cloudflare puts its token in the page's hidden
+# cf-turnstile-response field.
+TURNSTILE_ANSWERED_SCRIPT = """
+() => [...document.querySelectorAll('input[name="cf-turnstile-response"], textarea[name="cf-turnstile-response"]')]
+        .some((field) => (field.value || "").length > 0)
+"""
+FULL_PAGE_CHECK_KINDS = ("human check page", "DataDome")
+
+
+def browser_check_on_page(page) -> str:
+    """A browser check shown and not passed yet on this tab: 'Cloudflare Turnstile' (a box, also inside a form),
+    a full-page check ('human check page': "Just a moment", "Verify you are human"), or "" when there's none."""
+    for frame in page.frames:
+        if "challenges.cloudflare.com" not in (frame.url or ""):
+            continue
+        try:
+            box = frame.frame_element().bounding_box()
+        except Exception:
+            box = None
+        if not box or box["width"] < 30 or box["height"] < 30:
+            continue                          # an invisible check (it passes by itself) or one that went away
+        answered = False
+        for other_frame in page.frames:
+            if "challenges.cloudflare.com" in (other_frame.url or ""):
+                continue
+            try:
+                answered = answered or bool(other_frame.evaluate(TURNSTILE_ANSWERED_SCRIPT))
+            except Exception:
+                pass
+        if not answered:
+            return "Cloudflare Turnstile"
+    check_kind = captcha_on_page(page)
+    if check_kind in FULL_PAGE_CHECK_KINDS and not page_has_a_form(page):
+        return check_kind
+    return ""
+
+
 # ---------------------------------------------------------------- forms that make an account on the site
 # Some "apply" forms are a sign-up (lemon.io: "By registering, I agree to the Terms of Use"). Sending one makes an
 # account and agrees to that site's terms: the helper doesn't do that by itself. The signs, on visible elements:

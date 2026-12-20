@@ -245,7 +245,8 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
     ai_still_answering = {}                          # tab -> the AI request whose answers are still coming
     scan_number = 0
     human_check_seen_at = {}                         # tab -> when a "checking your browser" page was first seen
-    browser_check_seen_at = {}                       # the same, for handing a job to the PC (server, Assisted pilot)
+    browser_check_seen_at = {}                       # tab -> when an unpassed browser check was first seen (server)
+    browser_check_looked_at = 0.0                    # when the pages were last judged for one
     # Assisted apply: the person is at the screen for this one (a CAPTCHA). Fill it, then wait for them with no
     # time limit: no skipping the CAPTCHA, no sending by itself; done at the site's thank-you page, or when the
     # person marks it on the site's popup (looked at every few seconds) or on the bar here.
@@ -321,8 +322,11 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
         # On the server's live screen the person solves CAPTCHAs. Only a browser check that doesn't let the server's
         # browser through (Cloudflare's "Just a moment / Verify you are human", Himalayas 2026-12-20) goes to the
         # helper on the person's PC, whose own browser at home gets through.
-        if ON_SERVER and assisted and server:
-            blocked = browser_check_not_passed(application_tabs, browser_check_seen_at)
+        every_seconds = float(application.get("browser_check_every_seconds") or BROWSER_CHECK_EVERY_SECONDS)
+        if ON_SERVER and assisted and server and time.monotonic() - browser_check_looked_at >= every_seconds:
+            browser_check_looked_at = time.monotonic()
+            give_up_seconds = float(application.get("browser_check_give_up_seconds") or BROWSER_CHECK_GIVE_UP_SECONDS)
+            blocked = browser_check_not_passed(application_tabs, browser_check_seen_at, give_up_seconds)
             if blocked:
                 address, check_kind = blocked
                 try:
@@ -331,7 +335,7 @@ def open_and_fill(browser_context, application: dict, cv_path: Path, answers: qu
                     domain = urlsplit(address).hostname or address
                 close_job_tabs(browser_context, first_tab)
                 print(f"  {check_kind} on {domain} didn't let the server's browser through in "
-                      f"{SECONDS_BEFORE_HANDING_TO_THE_PC} s: handed to the helper on your PC, with the site's other jobs.")
+                      f"{give_up_seconds:g} s: handed to the helper on your PC, with the site's other jobs.")
                 return "skipped", f"Skipped: {domain}'s browser check wasn't passed on the server ({check_kind})."
         if server and (application.get("skip_captcha_sites") or by_itself) and not assisted:      # nobody there to solve it
             captcha = captcha_to_skip(application_tabs, application, human_check_seen_at)
@@ -527,25 +531,26 @@ def send_by_itself(application_tabs, tabs_with_a_form, ai_still_answering, last_
 
 
 SECONDS_A_HUMAN_CHECK_MAY_TAKE = 12      # "Checking your browser..." pages often let you through by themselves
-# On the server's live screen: a browser check page still there after this long (the person had time to tick
-# it) didn't let the server's browser through. Full-page checks only: a CAPTCHA inside a form is the person's.
-SECONDS_BEFORE_HANDING_TO_THE_PC = 90
-BROWSER_CHECK_KINDS = ("human check page", "Cloudflare Turnstile", "DataDome")
+# On the server's live screen: every BROWSER_CHECK_EVERY_SECONDS the pages are judged again for a browser check
+# (Cloudflare's box can appear late, after the page has loaded, or inside a sign-up form). One still not passed
+# after BROWSER_CHECK_GIVE_UP_SECONDS (the person had time to tick it) didn't let the server's browser through.
+# Both are in Settings -> Applying; these are the defaults.
+BROWSER_CHECK_EVERY_SECONDS = 10
+BROWSER_CHECK_GIVE_UP_SECONDS = 90
 
 
-def browser_check_not_passed(application_tabs: list, seen_at: dict) -> tuple[str, str] | None:
-    """(the tab's address, the kind of check) when a tab has shown a full-page browser check (no form on the page)
-    for SECONDS_BEFORE_HANDING_TO_THE_PC: the site doesn't let the server's browser through."""
+def browser_check_not_passed(application_tabs: list, seen_at: dict, give_up_seconds: float) -> tuple[str, str] | None:
+    """(the tab's address, the kind of check) when a tab has shown a browser check, not passed, for give_up_seconds.
+    Judged afresh at each look: a check that passed or went away starts its clock again if it comes back."""
     for tab in application_tabs:
         try:
-            check_kind = form_filling.captcha_on_page(tab)
-            is_a_browser_check = check_kind in BROWSER_CHECK_KINDS and not form_filling.page_has_a_form(tab)
+            check_kind = form_filling.browser_check_on_page(tab)
         except Exception:
             continue                                   # the page is changing: look next time
-        if not is_a_browser_check:
+        if not check_kind:
             seen_at.pop(tab, None)
             continue
-        if time.monotonic() - seen_at.setdefault(tab, time.monotonic()) >= SECONDS_BEFORE_HANDING_TO_THE_PC:
+        if time.monotonic() - seen_at.setdefault(tab, time.monotonic()) >= give_up_seconds:
             return tab.url or "", check_kind
     return None
 
